@@ -26,7 +26,6 @@ find_package(perception_3d REQUIRED)
 find_package(mpc_critics REQUIRED)
 find_package(trajectory_generators REQUIRED)
 find_package(dddmr_sys_core REQUIRED)
-find_package(dddmr_local_map REQUIRED)
 
 find_package(PCL REQUIRED)
 
@@ -80,7 +79,6 @@ set(dependencies
   mpc_critics
   trajectory_generators
   dddmr_sys_core
-  dddmr_local_map
 )
 
 include_directories(
@@ -102,15 +100,13 @@ endfunction()
 
 set(MPPI_BACKEND_SOURCES src/mppi_cuda_backend_stub.cpp)
 set(MPPI_CRITIC_SOURCES src/mppi_cuda_critics_stub.cpp)
-set(MPPI_TERRAIN_SOURCES src/mppi_cuda_terrain_stub.cpp)
 set(MPPI_OBSTACLE_SOURCES src/mppi_cuda_obstacles_stub.cpp)
-set(MPPI_LOCAL_MAP_SOURCES src/mppi_cuda_local_map_rollout_stub.cpp)
+set(MPPI_GPU_LOCAL_GRID_SOURCES src/mppi_gpu_local_grid_stub.cpp)
 if(MPPI_CUDA_AVAILABLE)
   set(MPPI_BACKEND_SOURCES src/mppi_cuda_backend.cu)
   set(MPPI_CRITIC_SOURCES src/mppi_cuda_critics.cu)
-  set(MPPI_TERRAIN_SOURCES src/mppi_cuda_terrain.cu)
   set(MPPI_OBSTACLE_SOURCES src/mppi_cuda_obstacles.cu)
-  set(MPPI_LOCAL_MAP_SOURCES src/mppi_cuda_local_map_rollout.cu)
+  set(MPPI_GPU_LOCAL_GRID_SOURCES src/mppi_gpu_local_grid.cu)
 endif()
 
 add_library(local_planner_mppi_controller SHARED
@@ -121,13 +117,12 @@ add_library(local_planner_mppi_controller SHARED
   src/mppi_obstacle_geometry.cpp
   src/mppi_tilted_plane.cpp
   src/mppi_planar_obstacles.cpp
-  src/mppi_local_map_rollout.cpp
+  src/mppi_environment_backend.cpp
   src/mppi_measured_travel.cpp
   ${MPPI_BACKEND_SOURCES}
   ${MPPI_CRITIC_SOURCES}
-  ${MPPI_TERRAIN_SOURCES}
   ${MPPI_OBSTACLE_SOURCES}
-  ${MPPI_LOCAL_MAP_SOURCES}
+  ${MPPI_GPU_LOCAL_GRID_SOURCES}
 )
 target_include_directories(local_planner_mppi_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -136,7 +131,6 @@ target_include_directories(local_planner_mppi_controller PUBLIC
 )
 target_link_libraries(local_planner_mppi_controller
   ${PCL_LIBRARIES}
-  dddmr_local_map::dddmr_local_map_core
 )
 if(MPPI_CUDA_AVAILABLE)
   target_link_libraries(local_planner_mppi_controller CUDA::cudart)
@@ -153,10 +147,10 @@ enable_default_optimized_runtime(local_planner_mppi_controller)
 # local_planner
 add_library(local_planner SHARED
   src/local_planner.cpp
+  src/mppi_gpu_local_grid_ros.cpp
 )
 target_link_libraries(local_planner
   local_planner_mppi_controller
-  dddmr_local_map::dddmr_local_map_ros
   ${PCL_LIBRARIES}
 )
 ament_target_dependencies(local_planner
@@ -252,25 +246,10 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
     local_planner_mppi_controller
   )
 
-  # New device terrain regression.
-  ament_add_gtest(test_mppi_cuda_terrain
-    test/test_mppi_cuda_terrain.cpp
-  )
-  target_link_libraries(test_mppi_cuda_terrain
-    local_planner_mppi_controller
-  )
-
   ament_add_gtest(test_mppi_cuda_obstacles
     test/test_mppi_cuda_obstacles.cpp
   )
   target_link_libraries(test_mppi_cuda_obstacles
-    local_planner_mppi_controller
-  )
-
-  ament_add_gtest(test_mppi_cuda_local_map_rollout
-    test/test_mppi_cuda_local_map_rollout.cpp
-  )
-  target_link_libraries(test_mppi_cuda_local_map_rollout
     local_planner_mppi_controller
   )
 
@@ -281,12 +260,31 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
     local_planner_mppi_controller
   )
 
-  ament_add_gtest(test_mppi_local_map_rollout
-    test/test_mppi_local_map_rollout.cpp
+  ament_add_gtest(test_mppi_environment_backend
+    test/test_mppi_environment_backend.cpp
   )
-  target_link_libraries(test_mppi_local_map_rollout
+  target_link_libraries(test_mppi_environment_backend
     local_planner_mppi_controller
   )
+
+  ament_add_gtest(test_mppi_gpu_local_grid
+    test/test_mppi_gpu_local_grid.cpp
+  )
+  target_link_libraries(test_mppi_gpu_local_grid
+    local_planner_mppi_controller
+  )
+  enable_default_optimized_runtime(test_mppi_gpu_local_grid)
+
+  ament_add_gtest(test_mppi_gpu_local_grid_ros
+    test/test_mppi_gpu_local_grid_ros.cpp
+  )
+  target_link_libraries(test_mppi_gpu_local_grid_ros
+    local_planner
+  )
+  ament_target_dependencies(test_mppi_gpu_local_grid_ros
+    ${dependencies}
+  )
+  enable_default_optimized_runtime(test_mppi_gpu_local_grid_ros)
 
   # Tilted-plane 2-D environment: frozen-plane transform, inclusive height-band
   # filtering, reference projection, anchor transfer, grid scene builder and
@@ -337,7 +335,6 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
   target_link_libraries(test_mppi_bypass_simulation
     local_planner_mppi_controller
   )
-  enable_default_optimized_runtime(test_mppi_local_map_rollout)
 
   enable_default_optimized_runtime(test_mppi_critic_manager)
 endif()

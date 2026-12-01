@@ -102,6 +102,27 @@ MPPI_HD inline double ackermannLimit(const MppiGenerationParams & params, const 
   return minValue(params.wz_max, steering_limit);
 }
 
+MPPI_HD inline double constrainYawRate(
+  const double requested_wz, const double previous_wz,
+  const double max_yaw_change, const double yaw_limit)
+{
+  const double reachable_wz = clampValue(
+    requested_wz, previous_wz - max_yaw_change, previous_wz + max_yaw_change);
+  return clampValue(reachable_wz, -yaw_limit, yaw_limit);
+}
+
+MPPI_HD inline double angularNoiseEnergy(
+  const double gamma, const double wz_std, const double nominal_wz,
+  const double actual_wz, const double baseline_wz)
+{
+  if(wz_std <= 1e-9 || gamma == 0.0){
+    return 0.0;
+  }
+  // Measure the effect of noise after projection at the same candidate speed.
+  // Fixed variance keeps this term bounded as the steering envelope shrinks.
+  return gamma * nominal_wz * (actual_wz - baseline_wz) / (wz_std * wz_std);
+}
+
 MPPI_HD inline MppiControl constrain(
   const MppiGenerationParams & params,
   const MppiControl & previous,
@@ -129,12 +150,8 @@ MPPI_HD inline MppiControl constrain(
     constrained.vx, minValue(bounded_low, bounded_high),
     maxValue(bounded_low, bounded_high));
 
-  const double requested_wz = clampValue(
-    requested.wz,
-    previous.wz - params.az_max * dt,
-    previous.wz + params.az_max * dt);
   const double limit = ackermannLimit(params, constrained.vx);
-  constrained.wz = clampValue(requested_wz, -limit, limit);
+  constrained.wz = constrainYawRate(requested.wz, previous.wz, params.az_max * dt, limit);
   return constrained;
 }
 
@@ -197,25 +214,24 @@ MPPI_HD inline void generateNoisedSample(
     const double warm_vx = step < warm_count ? warm[step].vx : 0.0;
     const double warm_wz = step < warm_count ? warm[step].wz : 0.0;
     const double dt = step == 0 ? params.controller_period : params.model_dt;
-    MppiControl requested;
-    requested.vx = warm_vx + noise_value.vx;
+    const double requested_vx = warm_vx + noise_value.vx;
     const MppiControl vx_only = constrainDefault(
-      params, previous, MppiControl{requested.vx, previous.wz}, dt);
+      params, previous, MppiControl{requested_vx, previous.wz}, dt);
+    const double yaw_limit = ackermannLimit(params, vx_only.vx);
     const double angular_noise_scale = params.use_debug_noise ? 1.0 :
-      (params.wz_std > 1e-9 ?
-      minValue(1.0, ackermannLimit(params, vx_only.vx) / params.wz_std) : 0.0);
-    requested.wz = warm_wz + noise_value.wz * angular_noise_scale;
+      (params.wz_std > 1e-9 ? minValue(1.0, yaw_limit / params.wz_std) : 0.0);
+    const double requested_wz = warm_wz + noise_value.wz * angular_noise_scale;
+    const double max_yaw_change = params.az_max * dt;
+    const double actual_wz = constrainYawRate(
+      requested_wz, previous.wz, max_yaw_change, yaw_limit);
+    const double baseline_wz = constrainYawRate(
+      warm_wz, previous.wz, max_yaw_change, yaw_limit);
     if(params.vx_std > 1e-9){
       energy += params.gamma / (params.vx_std * params.vx_std) *
         warm_vx * noise_value.vx;
     }
-    if(params.wz_std > 1e-9 && angular_noise_scale > 1e-9){
-      const double effective_wz_std = params.wz_std * angular_noise_scale;
-      const double effective_wz_noise = noise_value.wz * angular_noise_scale;
-      energy += params.gamma / (effective_wz_std * effective_wz_std) *
-        warm_wz * effective_wz_noise;
-    }
-    out[step] = constrainDefault(params, previous, requested, dt);
+    energy += angularNoiseEnergy(params.gamma, params.wz_std, warm_wz, actual_wz, baseline_wz);
+    out[step] = MppiControl{vx_only.vx, actual_wz};
     previous = out[step];
   }
 }
@@ -374,15 +390,13 @@ MPPI_HD inline void generateReverseSample(
       energy += params.gamma / (params.vx_std * params.vx_std) *
         (-ceiling) * noise_value.vx;
     }
-    if(params.wz_std > 1e-9 && angular_noise_scale > 1e-9){
-      const double effective_wz_std = params.wz_std * angular_noise_scale;
-      const double effective_wz_noise = noise_value.wz * angular_noise_scale;
-      energy += params.gamma / (effective_wz_std * effective_wz_std) *
-        previous.wz * effective_wz_noise;
-    }
     out[step] = constrain(
       params, previous, MppiControl{requested_vx, requested_wz}, dt,
       -ceiling, high);
+    const double baseline_wz = constrainYawRate(
+      previous.wz, previous.wz, params.az_max * dt, ackermannLimit(params, out[step].vx));
+    energy += angularNoiseEnergy(
+      params.gamma, params.wz_std, previous.wz, out[step].wz, baseline_wz);
     previous = out[step];
   }
 }

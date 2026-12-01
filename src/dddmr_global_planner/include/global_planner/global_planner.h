@@ -79,10 +79,12 @@ type edge_t is inside here
 
 /*srv msg for make plan*/
 #include "dddmr_sys_core/action/get_plan.hpp"
+#include "dddmr_sys_core/planner_diagnostics.h"
 #include <nav_msgs/msg/path.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <cstdint>
+#include <atomic>
 #include <string>
 
 namespace global_planner
@@ -184,6 +186,9 @@ class GlobalPlanner : public rclcpp::Node {
       rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_raw_route_path_;
       rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_frozen_route_path_;
       rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_route_request_stage_;
+      std::unique_ptr<dddmr_sys_core::PlannerDiagnostics> planner_diagnostics_;
+      std::atomic<bool> planner_cost_verified_{false};
+      perception_3d::SourceMapIdentity planner_verified_source_;
       rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_static_graph_;
       rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_weighted_pc_;
       std::size_t debug_goal_seq_;
@@ -275,7 +280,8 @@ class GlobalPlanner : public rclcpp::Node {
         bool * was_canceled = nullptr,
         std::size_t request_id = 0,
         std::size_t goal_seq = 0,
-        std::string * request_result_class = nullptr);
+        std::string * request_result_class = nullptr,
+        dddmr_sys_core::PlannerDiagnosticReason * request_reason = nullptr);
 
       void pubStaticGraph();
       void getROSPath(

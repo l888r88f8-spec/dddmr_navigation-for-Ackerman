@@ -17,6 +17,7 @@
 
 grid_global_planner:
   ros__parameters:
+    enable_detail_log: false                                      # 日志级别开关；true 输出 INFO 日志，false 仅保留 WARN/ERROR。
     ros:
       enable_ground_cloud: false                                   # live GroundMap 输入开关；离线入口强制关闭。
       enable_raw_cloud_fallback: false                             # 原始静态/动态点云回退；默认关闭，避免与 SourceObservation 重复。
@@ -46,7 +47,7 @@ grid_global_planner:
       metrics_topic: "~/metrics"                                   # 规划耗时、扩展数及地图更新统计话题。
       planner_stage_topic: /debug/planner_route_request_stage      # 阶段调试话题（绝对路径）。
 
-    raw_route_backend: graph_a_star                             # 后端：graph_a_star / hybrid_a_star；默认保留图搜索。
+    raw_route_backend: hybrid_a_star                             # 后端 graph_a_star / hybrid_a_star
 
     graph_a_star:
       max_samples: 2000000                                         # 单次搜索允许的采样数量上限。
@@ -58,6 +59,7 @@ grid_global_planner:
       boundary_penalty_weight: 3.0                                 # 同层实测边界软代价权重（无量纲）；按端点最大风险乘边长，仅软偏好不改可通行判定。
 
     hybrid_a_star:
+      enable_graph_guided_fast_path: true                         # Graph A* 引导的快速规划试验开关。
       primitive_length_m: 0.8                                      # 基础运动基元长度（m），hybrid_a_star 使用。
       steer_samples: 5                                             # 转向采样数，hybrid_a_star 使用。
       allow_reverse: false                                         # 倒车开关，hybrid_a_star 使用。
@@ -72,13 +74,14 @@ grid_global_planner:
       steering_penalty_weight: 0.1                                 # 转向软代价权重，hybrid_a_star 使用。
       terrain_cost_weight: 0.2                                     # 地形软代价权重，hybrid_a_star 使用。
       heading_bin_rad: 0.19634954084936207                         # 航向分箱（rad）。
-      corridor_initial_margin_m: 0.2                               # 走廊扩展：初始/步进边距（m）、最大扩展次数与单元容量。
+      corridor_initial_margin_m: 1.6                               # 走廊扩展：初始/步进边距（m）、最大扩展次数与单元容量。
       corridor_margin_step_m: 0.2                                  # 每次扩大搜索走廊的边距（m），hybrid_a_star 使用。
       corridor_max_enlargements: 3                                 # 搜索走廊最多扩大次数，hybrid_a_star 使用。
       corridor_max_corridor_cells: 2000000                         # 搜索走廊的细网格数量上限，hybrid_a_star 使用。
+      corridor_start_turnaround_radius_m: 4.0                      # 起点掉头圆盘半径（m）；仅前进搜索且初始航向与路线切线反向时启用，0 关闭。
 
     planning:
-      max_planning_time_sec: 10.0                                  # 单次规划时延上限（s）。
+      max_planning_time_sec: 60.0                                  # 单次规划时延上限（s）。
       max_latest_validation_time_sec: 2.0                          # 固定快照 A 的路径验证时延上限（s）；不跟随后续地图更新。
 
     # ==================== 静态地图重建 ====================

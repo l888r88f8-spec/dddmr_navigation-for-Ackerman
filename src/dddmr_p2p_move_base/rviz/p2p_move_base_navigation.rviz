@@ -381,6 +381,18 @@ Visualization Manager:
       Value: false
     - Class: rviz_default_plugins/MarkerArray
       Enabled: false
+      Name: GridSearchCorridors
+      Namespaces:
+        {}
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /grid_global_planner/search_corridors
+      Value: false
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: false
       Name: WheelSupport
       Namespaces:
         {}

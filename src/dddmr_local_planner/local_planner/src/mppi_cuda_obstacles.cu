@@ -1633,6 +1633,113 @@ public:
     return true;
   }
 
+  bool bindPlanarDeviceScene(
+    const MppiPlanarObstacleGridView & device_view,
+    std::string & error) override
+  {
+    error.clear();
+    planar_uploaded_ = false;
+    planar_distance_field_ = {};
+    planar_stats_.upload_ms = 0.0;
+    planar_stats_.grid_points = 0;
+    planar_stats_.grid_cells = 0;
+    if(!available(&error)){
+      error = "CUDA obstacle backend unavailable: " + error;
+      return false;
+    }
+    if(!device_view.valid || device_view.cells_x == 0 || device_view.cells_y == 0 ||
+       !std::isfinite(device_view.cell_size) || device_view.cell_size <= 0.0 ||
+       !std::isfinite(device_view.origin_x) || !std::isfinite(device_view.origin_y) ||
+       device_view.cell_offsets == nullptr ||
+       (device_view.point_count > 0 && device_view.points_xy == nullptr))
+    {
+      error = "planar device scene view is invalid";
+      return false;
+    }
+    if(device_view.cells_x >
+       std::numeric_limits<std::size_t>::max() / device_view.cells_y)
+    {
+      error = "planar device scene cell count overflow";
+      return false;
+    }
+    const std::size_t cell_count = device_view.cells_x * device_view.cells_y;
+    if(cell_count == std::numeric_limits<std::size_t>::max() ||
+       device_view.point_count > std::numeric_limits<std::size_t>::max() / 2u)
+    {
+      error = "planar device scene buffer size overflow";
+      return false;
+    }
+    const std::size_t offset_count = cell_count + 1u;
+    const std::size_t point_coord_count = 2u * device_view.point_count;
+
+    const auto & df = device_view.distance_field;
+    std::size_t df_count = 0;
+    const bool has_df = (df.distances != nullptr);
+    if(has_df){
+      if(df.width == 0 || df.height == 0 ||
+         df.width > std::numeric_limits<std::size_t>::max() / df.height ||
+         !std::isfinite(df.origin_x) || !std::isfinite(df.origin_y) ||
+         !std::isfinite(df.resolution) || df.resolution <= 0.0)
+      {
+        error = "invalid planar device distance field view";
+        return false;
+      }
+      df_count = df.width * df.height;
+    }
+
+    if(!ensureCapacity(planar_offsets_, planar_offset_capacity_, offset_count, error) ||
+       !ensureCapacity(planar_points_xy_, planar_points_xy_capacity_, point_coord_count, error))
+    {
+      return false;
+    }
+    if(has_df &&
+       !ensureCapacity(planar_distance_values_, planar_distance_capacity_, df_count, error))
+    {
+      return false;
+    }
+
+    const auto upload_start = std::chrono::steady_clock::now();
+    if(!checkCuda(cudaMemcpy(
+        planar_offsets_, device_view.cell_offsets,
+        offset_count * sizeof(std::uint32_t), cudaMemcpyDeviceToDevice),
+        "copy planar device cell offsets", error))
+    {
+      return false;
+    }
+    if(point_coord_count > 0 && !checkCuda(cudaMemcpy(
+        planar_points_xy_, device_view.points_xy,
+        point_coord_count * sizeof(double), cudaMemcpyDeviceToDevice),
+        "copy planar device points", error))
+    {
+      return false;
+    }
+    if(has_df){
+      if(!checkCuda(cudaMemcpy(
+          planar_distance_values_, df.distances,
+          df_count * sizeof(float), cudaMemcpyDeviceToDevice),
+          "copy planar device distance field", error))
+      {
+        return false;
+      }
+      planar_distance_field_ = {
+        planar_distance_values_, df.width, df.height, df.origin_x, df.origin_y, df.resolution};
+    }
+
+    planar_stats_.upload_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - upload_start).count();
+    planar_stats_.grid_points = device_view.point_count;
+    planar_stats_.grid_cells = cell_count;
+
+    planar_cells_x_ = device_view.cells_x;
+    planar_cells_y_ = device_view.cells_y;
+    planar_point_count_ = device_view.point_count;
+    planar_cell_size_ = device_view.cell_size;
+    planar_origin_x_ = device_view.origin_x;
+    planar_origin_y_ = device_view.origin_y;
+    planar_uploaded_ = true;
+    return true;
+  }
+
   bool rolloutPlanarBatch(
     const MppiPlanarBodyRect & body,
     const std::vector<MppiCandidate> & candidates,
@@ -1907,30 +2014,39 @@ public:
       return false;
     }
 
-    std::vector<GpuTrajectoryPoint> host_points(total_points);
-    std::vector<GpuTrajectoryPoint> host_probes(total_probes);
-    std::vector<std::size_t> host_probe_counts(run_probes ? candidates.size() : 0);
-    std::vector<double> host_first_block(run_probes ? candidates.size() : 0);
-    if(total_points > 0 && !checkCuda(cudaMemcpy(host_points.data(),
-        trajectory_points_, total_points * sizeof(GpuTrajectoryPoint),
-        cudaMemcpyDeviceToHost), "copy planar trajectory points", error))
-    {
-      return false;
-    }
-    if(total_probes > 0 && !checkCuda(cudaMemcpy(host_probes.data(),
-        probe_points_, total_probes * sizeof(GpuTrajectoryPoint),
-        cudaMemcpyDeviceToHost), "copy planar probe points", error))
-    {
-      return false;
-    }
-    if(run_probes && (!checkCuda(cudaMemcpy(host_probe_counts.data(), probe_counts_,
-        candidates.size() * sizeof(std::size_t), cudaMemcpyDeviceToHost),
-        "copy planar probe counts", error) ||
-       !checkCuda(cudaMemcpy(host_first_block.data(), probe_first_block_,
-        candidates.size() * sizeof(double), cudaMemcpyDeviceToHost),
-        "copy planar probe first block distances", error)))
-    {
-      return false;
+    const bool skip_readback = config.skip_host_readback && device_batch != nullptr;
+    std::vector<GpuTrajectoryPoint> host_points;
+    std::vector<GpuTrajectoryPoint> host_probes;
+    std::vector<std::size_t> host_probe_counts;
+    std::vector<double> host_first_block;
+    if(!skip_readback){
+      host_points.resize(total_points);
+      host_probes.resize(total_probes);
+      if(run_probes){
+        host_probe_counts.resize(candidates.size());
+        host_first_block.resize(candidates.size());
+      }
+      if(total_points > 0 && !checkCuda(cudaMemcpy(host_points.data(),
+          trajectory_points_, total_points * sizeof(GpuTrajectoryPoint),
+          cudaMemcpyDeviceToHost), "copy planar trajectory points", error))
+      {
+        return false;
+      }
+      if(total_probes > 0 && !checkCuda(cudaMemcpy(host_probes.data(),
+          probe_points_, total_probes * sizeof(GpuTrajectoryPoint),
+          cudaMemcpyDeviceToHost), "copy planar probe points", error))
+      {
+        return false;
+      }
+      if(run_probes && (!checkCuda(cudaMemcpy(host_probe_counts.data(), probe_counts_,
+          candidates.size() * sizeof(std::size_t), cudaMemcpyDeviceToHost),
+          "copy planar probe counts", error) ||
+         !checkCuda(cudaMemcpy(host_first_block.data(), probe_first_block_,
+          candidates.size() * sizeof(double), cudaMemcpyDeviceToHost),
+          "copy planar probe first block distances", error)))
+      {
+        return false;
+      }
     }
     const auto readback_end = std::chrono::steady_clock::now();
     planar_stats_.rollout_ms = std::chrono::duration<double, std::milli>(
@@ -1953,27 +2069,44 @@ public:
       }
     }
 
-    output.resize(candidates.size());
-    for(std::size_t i = 0; i < candidates.size(); ++i){
-      output[i].controls = candidates[i].controls;
-      output[i].points.reserve(control_counts[i]);
-      for(std::size_t j = 0; j < control_counts[i]; ++j){
-        output[i].points.push_back(toTrajectoryPoint(
-          host_points[point_starts[i] + j]));
-      }
-      if(run_probes){
-        output[i].probe_first_block_m = host_first_block[i];
-        output[i].probe_points.reserve(host_probe_counts[i]);
-        for(std::size_t j = 0; j < host_probe_counts[i]; ++j){
-          output[i].probe_points.push_back(toTrajectoryPoint(
-            host_probes[probe_starts[i] + j]));
+    if(!skip_readback){
+      output.resize(candidates.size());
+      for(std::size_t i = 0; i < candidates.size(); ++i){
+        output[i].controls = candidates[i].controls;
+        output[i].points.reserve(control_counts[i]);
+        for(std::size_t j = 0; j < control_counts[i]; ++j){
+          output[i].points.push_back(toTrajectoryPoint(
+            host_points[point_starts[i] + j]));
+        }
+        if(run_probes){
+          output[i].probe_first_block_m = host_first_block[i];
+          output[i].probe_points.reserve(host_probe_counts[i]);
+          for(std::size_t j = 0; j < host_probe_counts[i]; ++j){
+            output[i].probe_points.push_back(toTrajectoryPoint(
+              host_probes[probe_starts[i] + j]));
+          }
         }
       }
     }
+    else{
+      output.clear();
+    }
     if(device_batch != nullptr){
       *device_batch = MppiCudaTrajectoryBatchView{
-        trajectory_points_, probe_points_, controls_, candidates.size(),
-        total_points, flat_controls.size(), total_probes, per_candidate_probe};
+        trajectory_points_,
+        probe_points_,
+        controls_,
+        point_starts_,
+        control_counts_,
+        run_probes ? probe_starts_ : nullptr,
+        run_probes ? probe_counts_ : nullptr,
+        control_starts_,
+        candidates.size(),
+        total_points,
+        flat_controls.size(),
+        total_probes,
+        per_candidate_probe,
+        skip_readback};
     }
     return true;
   }

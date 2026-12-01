@@ -59,6 +59,60 @@ pcl::PointCloud<pcl::PointXYZ> PreprocessCloud(
   return output;
 }
 
+pcl::PointCloud<pcl::PointXYZ> PreprocessTerrainCloud(
+  const pcl::PointCloud<pcl::PointXYZI> & input,
+  const Eigen::Affine3d & body_to_global,
+  const CloudPreprocessorConfig & config,
+  double min_obstacle_intensity)
+{
+  if (!std::isfinite(config.window) || config.window <= 0.0 ||
+    !std::isfinite(config.voxel_size) || config.voxel_size <= 0.0 ||
+    !std::isfinite(config.min_height) || !std::isfinite(config.max_height) ||
+    config.min_height > config.max_height ||
+    !std::isfinite(min_obstacle_intensity) || min_obstacle_intensity < 0.0 ||
+    !body_to_global.matrix().allFinite())
+  {
+    throw std::invalid_argument("Invalid terrain cloud preprocessing bounds or transform");
+  }
+
+  auto filtered = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+  filtered->reserve(input.size());
+  const Eigen::Affine3d global_to_body = body_to_global.inverse();
+
+  for (const auto & point : input) {
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+      !std::isfinite(point.z) || !std::isfinite(point.intensity))
+    {
+      continue;
+    }
+    if (static_cast<double>(point.intensity) < min_obstacle_intensity) {
+      continue;
+    }
+    const Eigen::Vector3d p_body =
+      global_to_body * Eigen::Vector3d(point.x, point.y, point.z);
+    if (!IsWithinXYRadius(p_body.x(), p_body.y(), config.window)) {
+      continue;
+    }
+    if (p_body.z() < config.min_height || p_body.z() > config.max_height) {
+      continue;
+    }
+    filtered->emplace_back(point.x, point.y, point.z);
+  }
+  filtered->is_dense = true;
+  if (filtered->empty()) {
+    return *filtered;
+  }
+
+  pcl::PointCloud<pcl::PointXYZ> output;
+  pcl::VoxelGrid<pcl::PointXYZ> voxel;
+  voxel.setInputCloud(filtered);
+  const auto leaf = static_cast<float>(config.voxel_size);
+  voxel.setLeafSize(leaf, leaf, leaf);
+  voxel.filter(output);
+  output.is_dense = true;
+  return output;
+}
+
 sensor_msgs::msg::PointCloud2 MakePreprocessedCloudMessage(
   const pcl::PointCloud<pcl::PointXYZ> & cloud,
   const std_msgs::msg::Header & header, const std::string & global_frame)

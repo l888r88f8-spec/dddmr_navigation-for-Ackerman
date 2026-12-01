@@ -254,14 +254,14 @@ void StackedPerception::refreshObservationCache(){
     const std::size_t cached_points = shared_data_->aggregate_observation_ ?
       shared_data_->aggregate_observation_->points.size() : 0U;
     if(stale){
-      RCLCPP_INFO_THROTTLE(logger_->get_logger(), refresh_timing_clock, 2000,
+      RCLCPP_DEBUG_THROTTLE(logger_->get_logger(), refresh_timing_clock, 2000,
         "refreshCache stale=%d source_stamp_us=%llu cached_points=%zu",
         stale ? 1 : 0,
         static_cast<unsigned long long>(source_stamp_us),
         cached_points);
     }
     if(total_ms > 2.0){
-      RCLCPP_INFO_THROTTLE(logger_->get_logger(), refresh_timing_clock, 2000,
+      RCLCPP_DEBUG_THROTTLE(logger_->get_logger(), refresh_timing_clock, 2000,
         "writer-timing refreshCache stale=%d source_stamp_us=%llu total=%.3fms access_wait=%.3fms ground_wait=%.3fms held=%.3fms points=%zu",
         stale ? 1 : 0,
         static_cast<unsigned long long>(source_stamp_us),

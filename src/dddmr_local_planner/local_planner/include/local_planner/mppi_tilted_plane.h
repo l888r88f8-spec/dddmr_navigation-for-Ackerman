@@ -112,7 +112,34 @@ struct MppiPlanarScene
   std::size_t raw_obstacle_points{0};
   std::size_t filtered_obstacle_points{0};
   double distance_field_build_ms{-1.0};
+  bool device_scene_prebound{false};
 };
+
+struct MppiPlanarBypassProgressTarget
+{
+  bool valid{false};
+  bool exit_observed{false};
+  Eigen::Vector2d entry{Eigen::Vector2d::Zero()};
+  Eigen::Vector2d entry_direction{Eigen::Vector2d::Zero()};
+  Eigen::Vector2d exit{Eigen::Vector2d::Zero()};
+  Eigen::Vector2d exit_direction{Eigen::Vector2d::Zero()};
+  double body_radius{0.0};
+};
+
+// Locate the first blocked reference segment ahead of the vehicle in the
+// frozen plane. Collision and speed validation remain separate requirements.
+MppiPlanarBypassProgressTarget makeMppiPlanarBypassProgressTarget(
+  const MppiPlanarScene & scene);
+MppiBypassProgress evaluateMppiPlanarBypassProgress(
+  const MppiPlanarBypassProgressTarget & target,
+  const MppiScoredTrajectory & trajectory, MppiBypassSide side,
+  double model_dt, std::size_t command_index);
+
+// Average distance outside the map-XY goal tolerance over the first second,
+// normalized by the initial gap. The goal offset is relative to base_link.
+double mppiPlanarGoalApproachDelayCost(
+  const MppiPlanarFrame & frame, const Eigen::Vector2d & goal_offset_map_xy,
+  double goal_tolerance, const std::vector<MppiTrajectoryPoint> & points, double model_dt);
 
 // Configuration-time check of the configured body envelope: eight finite
 // vertices whose flattened form still encloses plane z=0 with a usable height
@@ -138,6 +165,15 @@ bool buildMppiTiltedPlaneScene(
   const std::vector<pcl::PointXYZ> & base_cuboid_vertices,
   const MppiPlanarFrame & frame,
   const MppiPlanarObstacleGridConfig & grid_config,
+  MppiPlanarScene * scene,
+  std::string * error = nullptr);
+
+bool buildMppiTiltedPlaneSceneFromGrid(
+  MppiPlanarObstacleGrid && grid,
+  std::size_t raw_obstacle_points,
+  const std::vector<geometry_msgs::msg::PoseStamped> & planner_path,
+  const std::vector<pcl::PointXYZ> & base_cuboid_vertices,
+  const MppiPlanarFrame & frame,
   MppiPlanarScene * scene,
   std::string * error = nullptr);
 

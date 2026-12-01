@@ -38,18 +38,15 @@
 #include <string>
 #include <vector>
 
-#include <dddmr_local_map/ros_adapter.hpp>
-
 #include <local_planner/mppi_critic_manager.h>
 #include <local_planner/mppi_controller.h>
 #include <local_planner/mppi_cuda_critics.h>
-#include <local_planner/mppi_cuda_local_map_rollout.h>
 #include <local_planner/mppi_cuda_obstacles.h>
-#include <local_planner/mppi_cuda_terrain.h>
 #include <local_planner/mppi_directed_retreat.h>
-#include <local_planner/mppi_local_map_rollout.h>
+#include <local_planner/mppi_environment_backend.h>
 #include <local_planner/mppi_measured_travel.h>
 #include <local_planner/mppi_obstacle_geometry.h>
+#include <local_planner/mppi_gpu_local_grid_ros.h>
 #include <local_planner/mppi_tilted_plane.h>
 #include <local_planner/published_cloud_cache.h>
 #include <local_planner/debug_publish.h>
@@ -83,6 +80,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -92,6 +90,7 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
 
     public:
       Local_Planner(const std::string& name);
+      bool requiresLocalPerception();
       
       void initial(
         const std::shared_ptr<perception_3d::Perception3D_ROS>& perception_3d,
@@ -141,6 +140,7 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
 
       std::string global_frame_;
       std::string robot_frame_;
+      std::string sensor_frame_{"hesai_lidar"};
       std::string odom_topic_;
       std::string odom_topic_qos_;
       bool debug_publish_robot_cuboid_;
@@ -159,6 +159,26 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       rclcpp::TimerBase::SharedPtr aggregate_cloud_timer_;
       rclcpp::CallbackGroup::SharedPtr aggregate_cloud_callback_group_;
       void publishAggregatedCloud();
+      double planar_min_obstacle_z_{local_planner::kMppiPlanarMinObstacleZ};
+      double planar_max_obstacle_z_{local_planner::kMppiPlanarMaxObstacleZ};
+      local_planner::MppiGpuLocalGridRosConfig mppi_gpu_local_grid_config_;
+      std::unique_ptr<local_planner::MppiGpuLocalGridRosAdapter>
+        mppi_gpu_local_grid_shadow_;
+      std::string mppi_cpu_cloud_topic_;
+      std::string mppi_cpu_cloud_qos_{"sensor_data"};
+      std::string mppi_obstacle_cloud_topic_{"/local_grid/obstacle_cloud"};
+      std::string mppi_ground_cloud_topic_{"/local_grid/ground_cloud"};
+      double mppi_cpu_cloud_max_age_sec_{0.8};
+      double mppi_cpu_cloud_max_range_{10.0};
+      rclcpp::CallbackGroup::SharedPtr mppi_cpu_cloud_callback_group_;
+      rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr mppi_cpu_cloud_sub_;
+      rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_mppi_cpu_obstacle_cloud_;
+      rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_mppi_cpu_ground_cloud_;
+      mutable std::mutex mppi_cpu_cloud_mutex_;
+      pcl::PointCloud<pcl::PointXYZI>::Ptr mppi_cpu_cloud_;
+      double mppi_cpu_cloud_stamp_sec_{0.0};
+      bool mppi_cpu_cloud_received_{false};
+      void cbMppiCpuCloud(sensor_msgs::msg::PointCloud2::ConstSharedPtr msg);
       
       /*For cuboid visualization*/
       visualization_msgs::msg::MarkerArray robot_cuboid_;
@@ -300,6 +320,10 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       base_trajectory::Trajectory buildPredictedTrajectory(
         double linear_velocity,
         double angular_velocity) const;
+      bool isRppTrajectoryInCollision(
+        const base_trajectory::Trajectory & trajectory,
+        const pcl::PointCloud<pcl::PointXYZI>::Ptr & observation,
+        const pcl::KdTreeFLANN<pcl::PointXYZI>::Ptr & observation_kdtree) const;
       base_trajectory::Trajectory buildPredictedTrajectoryFromMppiControls(
         const std::vector<local_planner::MppiControl> & controls,
         const local_planner::MppiPlanarScene * planar_scene = nullptr) const;
@@ -321,7 +345,8 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
         const std::vector<local_planner::MppiCandidate> & candidates,
         const local_planner::MppiObstacleSnapshot & obstacle_snapshot,
         const local_planner::MppiPlanarScene * planar_scene = nullptr,
-        local_planner::MppiCudaTrajectoryBatchView * device_batch = nullptr) const;
+        local_planner::MppiCudaTrajectoryBatchView * device_batch = nullptr,
+        bool skip_host_readback = false) const;
       dddmr_sys_core::PlannerState computeRppControlCommand(
         const std::string & controller_name,
         geometry_msgs::msg::Twist * cmd_vel);
@@ -329,31 +354,9 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
         const std::string & controller_name,
         geometry_msgs::msg::Twist * cmd_vel);
 
-      // One immutable local-map cycle: the adapter bundle, the single
-      // planner<-map transform for this cycle, and the exact starting pose
-      // shared by every candidate and the final weighted sequence.
-      struct MppiLocalMapCycle
-      {
-        std::shared_ptr<const dddmr_local_map::ros::AdapterHandle> handle;
-        local_planner::MppiLocalMapContext context;
-        Eigen::Isometry3d initial_pose_planner{Eigen::Isometry3d::Identity()};
-        std::uint64_t generation{0};
-        double measurement_stamp_sec{0.0};
-        double receive_steady_sec{0.0};
-      };
-
-      struct MppiLocalMapCriticBundle
-      {
-        local_planner::MppiCriticData data;
-        std::vector<bool> candidate_valid;
-        std::vector<local_planner::MppiLocalMapRolloutStatus> candidate_status;
-        std::vector<std::string> candidate_detail;
-        local_planner::MppiLateralOccupancyProfile lateral_profile;
-      };
-
-      bool isMppiLocalMapBackendSelected() const;
-      // True only for mppi.environment_backend=tilted_plane_2d.
+      // Derived from mppi.compute_backend: cpu -> tilted_plane_2d, cuda -> gpu_local_grid.
       bool isMppiTiltedPlaneBackendSelected() const;
+      bool isMppiGpuLocalGridBackendSelected() const;
       // Composes the one immutable plane cycle used by every candidate, the
       // final check, the output conversion and the retreat validator: frozen
       // map<-base_link transform, height-filtered/flattened obstacle grid,
@@ -363,19 +366,9 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
         const ControllerContext & context,
         local_planner::MppiPlanarScene * scene,
         std::string * reason) const;
-      bool acquireMppiLocalMapCycle(
-        MppiLocalMapCycle * cycle, std::string * reason);
-      bool revalidateMppiLocalMapCycle(
-        const MppiLocalMapCycle & cycle, std::string * reason);
-      local_planner::MppiLocalMapRolloutResult buildMppiLocalMapRollout(
-        const MppiLocalMapCycle & cycle,
-        const std::vector<local_planner::MppiControl> & controls) const;
-      MppiLocalMapCriticBundle buildMppiLocalMapCriticData(
-        const std::vector<local_planner::MppiCandidate> & candidates,
-        const MppiLocalMapCycle & cycle) const;
-      local_planner::MppiLateralOccupancyProfile measureMppiLateralOccupancyForLocalMap(
-        const std::vector<local_planner::MppiPathPoint> & path,
-        const MppiLocalMapCycle & cycle) const;
+      bool composeMppiGpuLocalGridScene(
+        local_planner::MppiPlanarScene * scene,
+        std::string * reason) const;
       local_planner::MppiLateralOccupancyProfile measureMppiLateralOccupancyForObstacleCloud(
         const std::vector<local_planner::MppiPathPoint> & path,
         const local_planner::MppiObstacleSnapshot & obstacle_snapshot) const;
@@ -393,14 +386,6 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       // allowed speed and the linear goal-approach slowdown, whichever is
       // lower. Applied to candidate rejection and the reverse ceiling.
       double mppiSpeedCap(double allowed_max_linear_speed) const;
-      base_trajectory::Trajectory buildTrajectoryFromProjectedMppiPoses(
-        const std::vector<Eigen::Isometry3d> & poses,
-        const rclcpp::Time & stamp) const;
-      dddmr_sys_core::PlannerState computeMppiLocalMapControlCommand(
-        const std::string & controller_name,
-        geometry_msgs::msg::Twist * cmd_vel);
-      void resetMppiLocalMapSequenceOnFailure(
-        const local_planner::MppiControl & measured_speed);
       void updateMppiMeasuredTravelFromOdom(
         const nav_msgs::msg::Odometry & msg);
 
@@ -414,7 +399,6 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       pcl::PointCloud<pcl::PointXYZI> pcl_prune_plan_; //@ will be copied to perception_ros, so do not use shared_ptr
       std::string name_;
       std::string controller_backend_;
-      std::string rpp_critic_trajectory_generator_name_;
       local_planner::MppiController mppi_controller_;
       local_planner::MppiDirectedRetreat mppi_directed_retreat_;
       std::size_t mppi_retreat_route_version_{std::numeric_limits<std::size_t>::max()};
@@ -463,6 +447,17 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       std::chrono::steady_clock::time_point mppi_blocked_diagnostics_last_{};
       bool mppi_debug_blocked_diagnostics_{true};
       double mppi_debug_blocked_diagnostics_period_{0.1};
+      struct MppiTimingWindow
+      {
+        std::chrono::steady_clock::time_point window_start{};
+        std::vector<double> total_ms;
+        std::vector<double> scoring_ms;
+        std::vector<double> plane_build_ms;
+        std::vector<double> rollout_ms;
+        std::vector<double> readback_ms;
+        std::vector<double> gpu_grid_ms;
+      };
+      MppiTimingWindow mppi_timing_window_;
 
       local_planner::MppiCriticManager mppi_critic_manager_;
       // Reusable CUDA objects. The const scoring helpers upload scene data
@@ -471,24 +466,16 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       // address, so allocator reuse cannot masquerade as the same scene.
       mutable std::unique_ptr<local_planner::MppiCudaCritics> mppi_cuda_critics_;
       mutable std::unique_ptr<local_planner::MppiCudaObstacles> mppi_cuda_obstacles_;
-      mutable std::unique_ptr<local_planner::MppiCudaTerrain> mppi_cuda_terrain_;
-      mutable std::unique_ptr<local_planner::MppiCudaLocalMapRollout>
-        mppi_cuda_local_map_rollout_;
       mutable pcl::PointCloud<pcl::PointXYZI>::Ptr
         mppi_cuda_obstacle_scene_cloud_;
       mutable std::shared_ptr<const local_planner::MppiObstacleSpatialIndex>
         mppi_cuda_obstacle_scene_index_;
-      mutable std::shared_ptr<const dddmr_local_map::MapSnapshot>
-        mppi_cuda_local_map_scene_snapshot_;
-      mutable std::shared_ptr<const dddmr_local_map::TerrainModel>
-        mppi_cuda_local_map_scene_terrain_;
-      mutable std::uint64_t mppi_cuda_local_map_scene_generation_{0};
-      mutable std::uint64_t mppi_cuda_local_map_scene_version_{0};
       // Tilted-plane CUDA scene cache: every successful composition receives a
       // fresh monotonic identity, and the device 2-D grid is re-uploaded only
       // when that identity differs from the last one uploaded.
       mutable std::uint64_t mppi_tilted_plane_scene_sequence_{0};
       mutable std::uint64_t mppi_cuda_planar_scene_identity_{0};
+      mutable std::uint64_t mppi_cuda_gpu_grid_sequence_{0};
       local_planner::MppiControl mppi_last_command_;
       bool mppi_use_perception_blocked_preemption_;
       // Simple MPPI 2-D avoidance: freeze the current base_link attitude for
@@ -497,6 +484,9 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       // mppi.environment_backend=tilted_plane_2d so legacy points and the
       // optional local_map backend retain their current semantics.
       std::string mppi_tilted_plane_init_error_;
+      std::string mppi_gpu_local_grid_init_error_;
+      void populateMppiPlanarPathOccupancy(
+        local_planner::MppiPlanarScene * scene) const;
       // Autoware-style geometric bypass side selection. When disabled the
       // controller keeps its previous cost-based side comparison.
       bool mppi_bypass_geometry_enabled_{true};
@@ -510,11 +500,7 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       local_planner::MppiEnvironmentBackend mppi_environment_backend_{
         local_planner::MppiEnvironmentBackend::kLegacyPoints};
       std::string mppi_environment_backend_name_{"legacy_points"};
-      std::string mppi_local_map_init_error_;
-      std::unique_ptr<dddmr_local_map::ros::LocalMapRosAdapter>
-        mppi_local_map_adapter_;
-      dddmr_local_map::ros::AdapterConfig mppi_local_map_config_;
-      double mppi_local_map_last_ros_stamp_sec_{-1.0};
+      std::string mppi_environment_backend_error_;
       std::vector<pcl::PointXYZ> robot_cuboid_vertices_;
       // Half the widest lateral extent of the loaded collision cuboid. Used as
       // the minimum free width a geometric bypass side must offer.
@@ -535,6 +521,10 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       double rpp_wheelbase_;
       double rpp_max_steer_;
       double rpp_max_angular_velocity_;
+      bool rpp_collision_check_enabled_{true};
+      double rpp_collision_search_radius_{2.5};
+      double rpp_collision_margin_distance_{0.15};
+      int rpp_collision_trajectory_point_step_{1};
 
 };
 

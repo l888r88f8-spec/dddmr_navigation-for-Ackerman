@@ -42,7 +42,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'planner',
-            default_value='original',
+            default_value='grid',
             choices=('original', 'grid'),
             description=(
                 'Global planner to start: original (global_planner) or grid '
@@ -113,14 +113,6 @@ def generate_launch_description():
                     'use_sim_time': use_sim,
                 },
             ],
-        ),
-        Node(
-            package='perception_3d',
-            executable='shared_cloud_preprocessor_node',
-            name='shared_cloud_preprocessor',
-            output='screen',
-            respawn=False,
-            parameters=[active_localization_config, {'use_sim_time': use_sim}]
         ),
         Node(
             package='global_planner',

@@ -1,0 +1,195 @@
+/**:
+  ros__parameters:
+    # 公共坐标系、话题与预处理窗口
+    global_frame: "map"
+    robot_base_frame: "diff_drive/base_link"
+    sensor_frame: "diff_drive/lidar_link"
+    input_cloud_topic: "/lio_sam/deskew/cloud_deskewed"                   # 雷达点云
+    preprocessed_cloud_topic: "/local_grid/obstacle_cloud"                       # 局部栅格（CUDA/CPU统一）输出非地面障碍点云
+    odom_topic: "/diff_drive/odom"                                                          # 底盘真实速度反馈；定位仍由 TF 提供
+    perception_window_size: 8.0                                                  # GPU 局部栅格与感知窗口半径（m）
+    min_obstacle_height: -1.0                                                    # 局部障碍裁剪最低相对高度（m）
+    marking_height: 0.8                                                          # 局部障碍裁剪最高相对高度（m）
+    expected_sensor_time: 1.5                                                    # 共享传感器时间容忍（s）
+
+    # 车体包络（碰撞检测）
+    cuboid:
+      flb: [0.50, 0.32, -0.32]                                                   # front-left-bottom
+      frb: [0.50, -0.32, -0.32]                                                  # front-right-bottom
+      flt: [0.50, 0.32, 0.55]                                                    # front-left-top
+      frt: [0.50, -0.32, 0.55]                                                   # front-right-top
+      blb: [-0.38, 0.32, -0.32]                                                  # back-left-bottom
+      brb: [-0.38, -0.32, -0.32]                                                 # back-right-bottom
+      blt: [-0.38, 0.32, 0.55]                                                   # back-left-top
+      brt: [-0.38, -0.32, 0.55]                                                  # back-right-top
+
+p2p_move_base:
+  ros__parameters:
+    orchestrator_frequency: 10.0                                                 # 控制调度频率（Hz），与局部控制同步
+    route_request_patience: 10.0                                                 # 探索桥接路径请求等待时长（s）
+    blocked_wait_patience: 2.0                                                   # blocked wait 状态最长持续时间（s）
+    collision_confirm_cycles: 5                                                  # 连续碰撞确认周期
+    blocked_confirm_time: 1.0                                                    # 阻塞持续确认时间（s）
+    min_replan_interval: 1.0                                                     # 探索重规划间隔（s）
+    route_deviation_confirm_cycles: 10                                           # 路径偏离连续确认周期
+    route_deviation_confirm_time: 1.0                                            # 路径偏离持续确认时间（s）
+    runtime_budget_safety_stop_enabled: false                                    # 初期只告警不因预算超限停车
+    max_local_planning_time_ms: 50.0                                             # Orin NX 局部规划预算（ms）
+    max_end_to_end_local_cycle_ms: 80.0                                          # Orin NX 单周期端到端预算（ms）
+    budget_warn_after_consecutive_overruns: 2                                    # 连续超预算告警阈值
+    budget_stop_after_consecutive_overruns: 10                                   # 连续超预算安全停车阈值
+    control_failure_patience: 8.0                                                # 控制连续失败容忍时间（s）
+    max_recovery_attempts: 4                                                     # 探索期间缩短恢复次数，超时交由新 waypoint
+    oscillation_distance: 0.5
+    oscillation_angle: 1.0
+    oscillation_patience: 12.0
+    tracking_controller_name: "ackermann_simple"
+    alignment_controller_name: "ackermann_heading_rotate_shortest"
+    recovery_action_name: ""
+
+# 路径请求由 tare_to_p2p_bridge 提供的轻量 /get_plan 承接
+global_plan_manager:
+  ros__parameters:
+    route_action_name: "get_plan"
+    route_request_frequency: -1.0
+    freeze_route_per_goal: false
+
+# 局部规划
+local_planner:
+  ros__parameters:
+    controller_frequency: 10.0
+    controller_backend: "mppi"
+
+    local_reference:
+      forward_distance: 10.0
+      backward_distance: 1.0
+
+    causal_prune_search_window: 40
+    causal_prune_max_index_jump: 15
+    causal_prune_max_arc_jump: 2.0
+    causal_prune_max_lateral_distance: 20.0
+    causal_prune_max_heading_error: 1.75
+    max_prune_failure_cycles: 3
+    allow_offroute_anchor_recovery: true
+    cached_pruned_path_timeout_sec: 0.8
+    prune_plane_timeout: 3.0
+
+    xy_goal_tolerance: 0.4
+    yaw_goal_tolerance: 3.14
+
+    mppi:
+      prediction_horizon_sec: 5.0
+      model_dt: 0.1
+      batch_size: 256
+      compute_backend: cuda
+      evaluation_distance: 0.0
+      structured_candidate_count: 8
+      structured_min_vx: 0.40
+      departure_lateral_offset: 0.42
+      iteration_count: 1
+      temperature: 0.1
+      gamma: 0.015
+      vx_std: 0.2
+      wz_std: 0.18
+      vx_min: 0.05
+      vx_max: 1.5
+      goal_slowdown_distance: 0.5
+      reverse_recovery_enabled: true
+      reverse_max_speed: 0.35
+      reverse_bypass_max_speed: 0.70
+      reverse_early_handoff_enabled: true
+      reverse_early_handoff_min_forward_travel: 0.30
+      reverse_early_handoff_cycles: 3
+      reverse_revalidate_near_distance: 2.0
+      reverse_far_invalid_cycles: 3
+      wz_max: 0.526
+      ax_min: -3.0
+      ax_max: 3.0
+      az_max: 3.5
+      wheelbase: 0.550
+      max_steer: 0.3270520925102273
+      seed: 7
+      regenerate_noises: false
+      use_perception_blocked_preemption: false
+      critics: ["ConstraintCritic", "ObstaclesCritic", "GoalCritic", "GoalAngleCritic", "PathAlignCritic", "PathFollowCritic", "PathAngleCritic", "PreferForwardCritic"]
+
+      ConstraintCritic:
+        cost_weight: 4.0
+        cost_power: 1
+
+      ObstaclesCritic:
+        cost_power: 1
+        critical_weight: 20.0
+        repulsion_weight: 1.5
+        collision_cost: 100000.0
+        collision_margin_distance: 0.20
+        near_goal_distance: 0.5
+        inflation_radius: 2.2
+        trajectory_point_step: 2
+
+      GoalCritic:
+        cost_weight: 5.0
+        cost_power: 1
+        threshold_to_consider: 0.5
+
+      GoalAngleCritic:
+        cost_weight: 3.0
+        cost_power: 1
+        threshold_to_consider: 0.5
+        symmetric_yaw_tolerance: false
+
+      PathAlignCritic:
+        cost_weight: 10.0
+        cost_power: 1
+        threshold_to_consider: 0.5
+        max_path_occupancy_ratio: 0.07
+        offset_from_furthest: 20
+        trajectory_point_step: 2
+        use_path_orientations: false
+
+      PathFollowCritic:
+        cost_weight: 10.0
+        cost_power: 1
+        threshold_to_consider: 0.5
+        offset_from_furthest: 6
+
+      PathAngleCritic:
+        cost_weight: 2.2
+        cost_power: 1
+        threshold_to_consider: 0.5
+        max_angle_to_furthest: 0.785398
+        offset_from_furthest: 4
+        mode: 0
+
+      PreferForwardCritic:
+        cost_weight: 5.0
+        cost_power: 1
+        threshold_to_consider: 0.5
+
+      gpu_local_grid:
+        cloud_qos: "sensor_data"                                                 # 输入话题和超时继承顶部 input_cloud_topic / expected_sensor_time；sensor_data | reliable
+        sensor_height_fallback: 0.40
+        publish_debug_clouds: true
+        status_log_period_sec: 0.0
+        voxel_size: 0.10
+        blind_zone_radius: 2.0
+        visible_ttl: 0.8
+        blind_ttl: 3.5
+        base_contact_height: 0.22
+        max_ground_slope_deg: 38.0
+        obstacle_min_height: 0.15
+        obstacle_max_height: 1.50
+        min_obstacle_neighbors: 1
+        polar_num_sectors: 180
+        polar_bin_size: 0.10
+
+      debug_blocked_diagnostics: false
+      debug_blocked_diagnostics_period: 0.5
+
+    debug_publish:
+      robot_cuboid: false
+      aggregated_pc: false
+      prune_plan: false
+      accepted_trajectory: false
+      best_trajectory: true
+      all_trajectories: false

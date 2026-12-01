@@ -96,28 +96,6 @@ ament_target_dependencies(p2p_runtime_budget_monitor
   rclcpp
 )
 
-add_library(p2p_local_obstacle_layer SHARED
-  src/local_obstacle_layer.cpp
-)
-
-add_library(p2p_local_avoidance_policy SHARED
-  src/local_avoidance_policy.cpp
-)
-target_link_libraries(p2p_local_avoidance_policy
-  p2p_local_obstacle_layer
-)
-
-add_library(p2p_local_obstacle_layer_ros SHARED
-  src/local_obstacle_layer_ros.cpp
-)
-target_link_libraries(p2p_local_obstacle_layer_ros
-  p2p_local_obstacle_layer
-)
-ament_target_dependencies(p2p_local_obstacle_layer_ros
-  sensor_msgs
-  std_msgs
-)
-
 # p2p_mov2_base
 add_library(p2p_mov2_base SHARED
   src/p2p_move_base.cpp
@@ -132,7 +110,6 @@ target_link_libraries(p2p_mov2_base
   p2p_global_plan_manager
   p2p_navigation_fault_policy
   p2p_runtime_budget_monitor
-  p2p_local_obstacle_layer_ros
   Threads::Threads
 )
 ament_target_dependencies(p2p_mov2_base
@@ -156,9 +133,6 @@ install(TARGETS
   p2p_global_plan_manager
   p2p_navigation_fault_policy
   p2p_runtime_budget_monitor
-  p2p_local_obstacle_layer
-  p2p_local_avoidance_policy
-  p2p_local_obstacle_layer_ros
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
@@ -184,6 +158,7 @@ install(DIRECTORY
 # Install Python executables
 install(PROGRAMS
   script/clicked2goal.py
+  script/tare_to_p2p_bridge.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -195,31 +170,13 @@ ament_export_libraries(
   p2p_global_plan_manager
   p2p_navigation_fault_policy
   p2p_runtime_budget_monitor
-  p2p_local_obstacle_layer
-  p2p_local_avoidance_policy
-  p2p_local_obstacle_layer_ros
 )
 ament_export_dependencies(${dependencies})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
-  ament_add_pytest_test(test_localization_launch_parameters
-    test/test_localization_launch_parameters.py
-    ENV PYTHONDONTWRITEBYTECODE=1
-  )
-
-  ament_add_pytest_test(test_grid_localization_launch_parameters
-    test/test_grid_localization_launch_parameters.py
-    ENV PYTHONDONTWRITEBYTECODE=1
-  )
-
   ament_add_pytest_test(test_navigation_launch_parameters
     test/test_navigation_launch_parameters.py
-    ENV PYTHONDONTWRITEBYTECODE=1
-  )
-
-  ament_add_pytest_test(test_local_map_launch_parameters
-    test/test_local_map_launch_parameters.py
     ENV PYTHONDONTWRITEBYTECODE=1
   )
 
@@ -262,31 +219,6 @@ if(BUILD_TESTING)
   )
   ament_target_dependencies(test_runtime_budget_monitor
     rclcpp
-  )
-
-  ament_add_gtest(test_local_obstacle_layer
-    test/test_local_obstacle_layer.cpp
-  )
-  target_link_libraries(test_local_obstacle_layer
-    p2p_local_obstacle_layer
-  )
-
-  ament_add_gtest(test_local_avoidance_policy
-    test/test_local_avoidance_policy.cpp
-  )
-  target_link_libraries(test_local_avoidance_policy
-    p2p_local_avoidance_policy
-  )
-
-  ament_add_gtest(test_local_obstacle_layer_ros
-    test/test_local_obstacle_layer_ros.cpp
-  )
-  target_link_libraries(test_local_obstacle_layer_ros
-    p2p_local_obstacle_layer_ros
-  )
-  ament_target_dependencies(test_local_obstacle_layer_ros
-    sensor_msgs
-    std_msgs
   )
 
   ament_add_gtest(test_p2p_move_base_config

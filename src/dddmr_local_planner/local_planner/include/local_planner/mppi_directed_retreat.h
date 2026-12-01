@@ -60,6 +60,7 @@ public:
   {
     reset();
     braking_ = true;
+    braking_cycles_ = 0;
   }
 
   // Diagnostics: total validator calls in the last update and validator calls
@@ -98,6 +99,10 @@ private:
   std::size_t progress_ = 0;
   int direction_ = 0;
   Phase phase_ = Phase::Reverse;
+  int brake_to_forward_cycles_ = 0;
+  int braking_cycles_ = 0;
+  int reverse_brake_cycles_ = 0;
+  std::size_t far_invalid_cycles_ = 0;
   MppiRetreatPose anchor_;
   MppiRetreatPose reconnect_goal_;
   std::string reason_;

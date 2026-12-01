@@ -16,6 +16,7 @@
   <depend>rclcpp</depend>
   <depend>rclcpp_action</depend>
   <depend>rclcpp_lifecycle</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>visualization_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>sensor_msgs</depend>

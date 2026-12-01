@@ -29,6 +29,7 @@ public:
   using CancelRequestedCallback = std::function<bool()>;
   struct ProjectionDiagnostics
   {
+    bool attempted = false;
     bool success = false;
     double query_x = std::numeric_limits<double>::quiet_NaN();
     double query_y = std::numeric_limits<double>::quiet_NaN();

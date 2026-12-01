@@ -1388,7 +1388,8 @@ SupportRejection CheckBodyEnvelope(
 // observed headroom, and its result must never be read as real-vehicle
 // feasibility.
 WheelSupportEvaluation EvaluateOfflineKinematicStaticMap(
-  const MapSnapshot & map, const VehicleCapabilityConfig & vehicle,
+  const MapSnapshot & map, const ObstacleDistanceField & distance_field,
+  const VehicleCapabilityConfig & vehicle,
   const WheelSupportOptions & options, const WheelSupportQuery & query)
 {
   WheelSupportEvaluation result;
@@ -1529,6 +1530,64 @@ WheelSupportEvaluation EvaluateOfflineKinematicStaticMap(
           center_best_delta = delta;
           center_node = node;
         }
+      }
+    }
+    if (center_node == nullptr && !center_saw_prohibited) {
+      // Allow a 3x3 neighbor plane reference for single-cell static ground
+      // holes when four-wheel ground support checking is disabled; cell-level
+      // footprint collision and prohibited checks remain enforced below.
+      const TerrainNode * fallback_node = nullptr;
+      bool fallback_is_clear = false;
+      double fallback_best_delta = std::numeric_limits<double>::infinity();
+      int fallback_best_manhattan = std::numeric_limits<int>::max();
+      for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+          if (dx == 0 && dy == 0) {
+            continue;
+          }
+          const FineCellIndex neighbor_cell{
+            center_cell->x + dx, center_cell->y + dy};
+          const std::vector<TerrainNodeId> * neighbor_nodes =
+            terrain.FindNodesInCell(neighbor_cell);
+          if (neighbor_nodes == nullptr) {
+            continue;
+          }
+          const int manhattan = std::abs(dx) + std::abs(dy);
+          for (const TerrainNodeId id : *neighbor_nodes) {
+            const TerrainNode * node = terrain.FindNode(id);
+            if (node == nullptr ||
+              node->status == TerrainStatus::kProhibited ||
+              !node->IsSupported() || !node->plane.valid)
+            {
+              continue;
+            }
+            const ObstacleAttributes obs = map.MergedObstacle(id);
+            if (obs.IsOccupied()) {
+              continue;
+            }
+            const double height =
+              PlaneHeight(*node, query.center.x, query.center.y);
+            if (!std::isfinite(height)) {
+              continue;
+            }
+            const bool is_clear = obs.CombinedState() == ObstacleState::kClear;
+            const double delta = std::abs(height - query.center.z);
+            const bool better =
+              (fallback_node == nullptr) ||
+              (is_clear != fallback_is_clear ? is_clear :
+              (delta != fallback_best_delta ? delta < fallback_best_delta :
+              manhattan < fallback_best_manhattan));
+            if (better) {
+              fallback_node = node;
+              fallback_is_clear = is_clear;
+              fallback_best_delta = delta;
+              fallback_best_manhattan = manhattan;
+            }
+          }
+        }
+      }
+      if (fallback_node != nullptr) {
+        center_node = fallback_node;
       }
     }
     if (center_node == nullptr) {
@@ -1792,7 +1851,27 @@ WheelSupportEvaluation EvaluateOfflineKinematicStaticMap(
     };
   double minimum_ground = std::numeric_limits<double>::infinity();
   double boundary_risk = 0.0;
+  double obstacle_risk = 0.0;
   std::size_t cell_queries = 0;
+  std::size_t distance_queries = 0;
+  const bool obstacle_penalty_enabled =
+    options.obstacle_penalty_distance_m > 0.0 &&
+    options.obstacle_penalty_weight > 0.0;
+  const auto accumulate_obstacle_risk = [&](TerrainNodeId id) {
+      if (!obstacle_penalty_enabled) {
+        return;
+      }
+      ++distance_queries;
+      const double obstacle_distance = distance_field.DistanceM(id);
+      if (std::isfinite(obstacle_distance) &&
+        obstacle_distance < options.obstacle_penalty_distance_m)
+      {
+        const double penalty = options.obstacle_penalty_weight *
+          (options.obstacle_penalty_distance_m - obstacle_distance) /
+          options.obstacle_penalty_distance_m;
+        obstacle_risk = std::max(obstacle_risk, penalty);
+      }
+    };
   for (std::int64_t cell_x = first_cell->x; cell_x <= last_cell->x; ++cell_x) {
     for (std::int64_t cell_y = first_cell->y; cell_y <= last_cell->y;
       ++cell_y)
@@ -1931,6 +2010,7 @@ WheelSupportEvaluation EvaluateOfflineKinematicStaticMap(
           terrain.InsufficientConnectionDistanceM(selected->id),
           options.boundary_penalty_distance_m,
           options.boundary_penalty_weight));
+      accumulate_obstacle_risk(selected->id);
       if (has_measured_chassis_clearance &&
         ground > body_bottom_z(x, y) + 1.0e-6)
       {
@@ -1941,6 +2021,7 @@ WheelSupportEvaluation EvaluateOfflineKinematicStaticMap(
       }
     }
   }
+  accumulate_obstacle_risk(nodes[0]->id);
 
   result.model = TraversabilityModel::kOfflineKinematicStaticMap;
   result.physical_coverage_known = false;
@@ -1992,9 +2073,11 @@ WheelSupportEvaluation EvaluateOfflineKinematicStaticMap(
     options.slope_penalty_weight *
     (std::abs(fit.pitch) + std::abs(fit.roll)) +
     options.residual_penalty_weight * fit.residual_rms +
-    boundary_risk;
+    boundary_risk +
+    obstacle_risk;
   result.timing.sample_count = cell_queries;
   result.timing.cell_queries = cell_queries;
+  result.timing.distance_queries = distance_queries;
   return result;
 }
 
@@ -2582,7 +2665,7 @@ WheelSupportEvaluation WheelSupportEvaluator::Evaluate(
   if (options_.model == TraversabilityModel::kOfflineKinematicStaticMap) {
     return finish(
       EvaluateOfflineKinematicStaticMap(
-        map, vehicle_, options_, query));
+        map, distance_field, vehicle_, options_, query));
   }
 
   const TerrainSnapshot & terrain = *map.fine_terrain();

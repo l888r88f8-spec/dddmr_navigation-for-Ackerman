@@ -1,0 +1,32 @@
+terrainAnalysis:
+  ros__parameters:
+    scanVoxelSize: 0.10
+    terrainRange: 8.0
+    decayTime: 0.5
+    noDecayDis: 0.0
+    clearingDis: 8.0
+    useSorting: false
+    quantileZ: 0.25
+    considerDrop: false
+    limitGroundLift: true
+    maxGroundLift: 0.10
+    useLocalPlaneFit: true
+    maxGroundSlopeDeg: 38.0
+    planeInlierMargin: 0.06
+    clearDyObs: true
+    minDyObsDis: 0.4
+    minDyObsAngle: 0.0
+    minDyObsRelZ: -0.5
+    absDyObsRelZThre: 0.2
+    minDyObsVFOV: -16.0
+    maxDyObsVFOV: 16.0
+    minDyObsPointNum: 1
+    noDataObstacle: false
+    noDataBlockSkipNum: 0
+    minBlockPointNum: 4
+    vehicleHeight: 0.9
+    voxelPointUpdateThre: 100
+    voxelTimeUpdateThre: 1.5
+    minRelZ: -2.5
+    maxRelZ: 1.2
+    disRatioZ: 0.2

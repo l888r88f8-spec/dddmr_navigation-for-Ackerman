@@ -324,6 +324,7 @@ bool ForwardHybridAStar::PoseToGroundIndex(
 
   if (diagnostics != nullptr) {
     *diagnostics = ProjectionDiagnostics();
+    diagnostics->attempted = true;
     diagnostics->query_x = x;
     diagnostics->query_y = y;
     diagnostics->query_z = z_hint;

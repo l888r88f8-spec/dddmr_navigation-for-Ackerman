@@ -34,6 +34,14 @@ pcl::PointCloud<pcl::PointXYZ> PreprocessCloud(
   const Eigen::Affine3d & body_to_global,
   const CloudPreprocessorConfig & config);
 
+// Filter a global-frame terrain cloud (intensity = height above local ground)
+// by minimum obstacle intensity, body-XY radius, and body-Z bounds, then voxelize.
+pcl::PointCloud<pcl::PointXYZ> PreprocessTerrainCloud(
+  const pcl::PointCloud<pcl::PointXYZI> & input,
+  const Eigen::Affine3d & body_to_global,
+  const CloudPreprocessorConfig & config,
+  double min_obstacle_intensity);
+
 sensor_msgs::msg::PointCloud2 MakePreprocessedCloudMessage(
   const pcl::PointCloud<pcl::PointXYZ> & cloud,
   const std_msgs::msg::Header & acquisition_header,

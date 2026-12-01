@@ -10,6 +10,32 @@
 namespace local_planner
 {
 
+struct MppiCudaDevicePostProcess
+{
+  bool enabled = false;
+  bool use_fp32_path_search = true;
+
+  bool bypass_target_valid = false;
+  bool bypass_exit_observed = false;
+  double bypass_entry_x = 0.0;
+  double bypass_entry_y = 0.0;
+  double bypass_entry_dir_x = 1.0;
+  double bypass_entry_dir_y = 0.0;
+  double bypass_exit_x = 0.0;
+  double bypass_exit_y = 0.0;
+  double bypass_exit_dir_x = 1.0;
+  double bypass_exit_dir_y = 0.0;
+  double bypass_body_radius = 0.0;
+  std::size_t bypass_command_index = 0;
+
+  bool goal_approach_active = false;
+  double goal_approach_weight = 0.0;
+  double goal_offset_map_x = 0.0;
+  double goal_offset_map_y = 0.0;
+  double goal_tolerance = 0.0;
+  double planner_xy_from_plane[4] = {1.0, 0.0, 0.0, 1.0};
+};
+
 // GPU implementation of the complete MPPI critic pass.
 //
 // The class deliberately has the same input/output types as MppiCriticManager:
@@ -54,13 +80,15 @@ public:
     const MppiCriticData & data,
     const MppiCudaTrajectoryBatchView & device_batch,
     MppiCriticResult & result,
-    std::string & error);
+    std::string & error,
+    const MppiCudaDevicePostProcess * post_process = nullptr);
 
 private:
   bool scoreImpl(
     const MppiCriticConfig & config,
     const MppiCriticData & data,
     const MppiCudaTrajectoryBatchView * device_batch,
+    const MppiCudaDevicePostProcess * post_process,
     MppiCriticResult & result,
     std::string & error);
 

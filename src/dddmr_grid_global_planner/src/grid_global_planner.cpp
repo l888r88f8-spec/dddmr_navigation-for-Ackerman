@@ -104,7 +104,7 @@ const std::map<std::string, StartupAliasSpec> & StartupAliasSpecs()
 void RejectUnsupportedStartupAliasGroups(
   const std::map<std::string, rclcpp::ParameterValue> & overrides)
 {
-  const std::array<const char *, 18> hybrid_keys{
+  const std::array<const char *, 20> hybrid_keys{
     "primitive_length_m",
     "steer_samples",
     "allow_reverse",
@@ -115,6 +115,7 @@ void RejectUnsupportedStartupAliasGroups(
     "goal_connection_max_length_m",
     "goal_connection_samples",
     "max_coarse_routes",
+    "enable_graph_guided_fast_path",
     "reverse_penalty_weight",
     "steering_penalty_weight",
     "terrain_cost_weight",
@@ -123,6 +124,7 @@ void RejectUnsupportedStartupAliasGroups(
     "corridor_margin_step_m",
     "corridor_max_enlargements",
     "corridor_max_corridor_cells",
+    "corridor_start_turnaround_radius_m",
   };
   const auto is_supported_hybrid_key = [&hybrid_keys](
     const std::string & name) {
@@ -259,6 +261,14 @@ constexpr char kResultInternalError[] = "internal_error";
 constexpr char kResultLatestInvalid[] = "latest_validation_invalid";
 constexpr char kResultBusy[] = "busy";
 constexpr char kResultDeactivated[] = "deactivated";
+
+// Opt-in graph-guided hybrid fast path. The graph trial is a fixed, small slice
+// of the request sample allowance and is reserved even when it fails so the
+// normal coarse/fine pipeline always keeps the remainder. The graph deadline is
+// additionally capped, and never extends the caller's original deadline.
+constexpr std::size_t kGraphGuidanceSampleReserve = 16'000;
+constexpr std::chrono::milliseconds kGraphGuidanceDeadline{35};
+constexpr std::size_t kGraphGuidanceMinPathPoints = 2;
 
 // Converts a steady-clock elapsed interval to the action's Duration field.
 builtin_interfaces::msg::Duration ToRosDuration(std::chrono::nanoseconds ns)
@@ -1303,6 +1313,8 @@ void GridGlobalPlanner::LoadWheelAndSearchConfiguration()
       1, GetIntParameter("hybrid_a_star.goal_connection_samples", 12)));
   search.use_coarse_guidance =
     GetBoolParameter("terrain.use_coarse_guidance", true);
+  search.enable_graph_guided_fast_path =
+    GetBoolParameter("hybrid_a_star.enable_graph_guided_fast_path", false);
   search.max_coarse_routes = static_cast<std::size_t>(
     std::max<std::int64_t>(
       1, GetIntParameter("hybrid_a_star.max_coarse_routes", 2)));
@@ -1318,6 +1330,9 @@ void GridGlobalPlanner::LoadWheelAndSearchConfiguration()
     GetDoubleParameter("hybrid_a_star.corridor_initial_margin_m", 0.20);
   search.corridor.margin_step_m =
     GetDoubleParameter("hybrid_a_star.corridor_margin_step_m", 0.20);
+  search.corridor.start_turnaround_radius_m =
+    GetDoubleParameter(
+    "hybrid_a_star.corridor_start_turnaround_radius_m", 4.0);
   search.corridor.max_enlargements = static_cast<std::size_t>(
     std::max<std::int64_t>(
       0, GetIntParameter("hybrid_a_star.corridor_max_enlargements", 3)));
@@ -1369,9 +1384,13 @@ void GridGlobalPlanner::LoadValidationConfiguration()
     std::max<std::int64_t>(
       1, GetIntParameter("validation.max_samples", 100'000)));
   validation.max_wheel_sample_spacing_m =
-    GetDoubleParameter("validation.max_wheel_sample_spacing_m", 0.05);
+    GetDoubleParameter(
+    "validation.max_wheel_sample_spacing_m",
+    config_.search.max_wheel_sample_spacing_m);
   validation.max_yaw_sample_step_rad =
-    GetDoubleParameter("validation.max_yaw_sample_step_rad", 0.10);
+    GetDoubleParameter(
+    "validation.max_yaw_sample_step_rad",
+    config_.search.max_yaw_sample_step_rad);
   validation.changed_pose_tolerance_m =
     GetDoubleParameter("validation.changed_pose_tolerance_m", 0.03);
   validation.segment_endpoint_tolerance_m =
@@ -1625,6 +1644,8 @@ void GridGlobalPlanner::LoadRosAndDiagnosticConfiguration()
     GetBoolParameter("diagnostics.publish_coarse_debug", true);
   config_.publish_corridor_debug =
     GetBoolParameter("diagnostics.publish_corridor_debug", true);
+  config_.publish_search_corridor_debug =
+    GetBoolParameter("diagnostics.publish_search_corridor_debug", false);
   config_.publish_cost_debug =
     GetBoolParameter("diagnostics.publish_cost_debug", true);
   config_.max_visualization_points = static_cast<std::size_t>(
@@ -1844,12 +1865,19 @@ void GridGlobalPlanner::CreateRosInterfaces()
   corridor_publisher_ =
     create_publisher<visualization_msgs::msg::MarkerArray>(
     config_.corridor_topic, stream_qos);
+  if (config_.publish_search_corridor_debug) {
+    search_corridor_publisher_ =
+      create_publisher<visualization_msgs::msg::MarkerArray>("~/search_corridors", latched_qos);
+  }
   cost_publisher_ = create_publisher<std_msgs::msg::Float64MultiArray>(
     config_.cost_topic, latched_qos);
   diagnostics_publisher_ = create_publisher<std_msgs::msg::String>(
     config_.diagnostics_topic, stream_qos);
   version_publisher_ = create_publisher<std_msgs::msg::String>(
     config_.version_topic, latched_qos);
+  planner_diagnostics_ = std::make_unique<dddmr_sys_core::PlannerDiagnostics>(*this, "grid");
+  planning_readiness_timer_ = create_wall_timer(
+    std::chrono::milliseconds(500), std::bind(&GridGlobalPlanner::PublishPlanningReadiness, this));
   fallback_publisher_ = create_publisher<std_msgs::msg::String>(
     config_.fallback_topic, latched_qos);
   wheel_debug_publisher_ = create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -2098,6 +2126,44 @@ bool GridGlobalPlanner::BuildOfflineSnapshotFromClouds(
       result.metrics.obstacle_records,
       result.snapshot->static_obstacles().tiles_layer().tiles().size());
     return true;
+  }
+  // Standalone static-grid path: attach the coarse summary once here so the same
+  // hybrid A* corridor flow is testable with fixed start/goal/heading. The worker
+  // adoption branch above deliberately leaves coarse ownership to the map worker.
+  if (config_.search.use_coarse_guidance && result.snapshot &&
+    result.snapshot->fine_terrain())
+  {
+    try {
+      std::shared_ptr<const CoarseTerrainMap> coarse =
+        OverlayCoarseTerrain(
+        nullptr, result.snapshot->fine_terrain(), {}, config_.coarse);
+      if (coarse != nullptr && coarse->IsUsable()) {
+        // Reuse the accepted fine pointer, layers, obstacle version and ready
+        // field; MapSnapshot validates the coarse revision/content hash and
+        // rejects any mismatch, leaving the fine-only snapshot untouched.
+        result.snapshot = MapSnapshot::CreateWithPinnedField(
+          result.snapshot->fine_terrain(), std::move(coarse),
+          result.snapshot->static_obstacles(),
+          result.snapshot->dynamic_obstacles(),
+          result.snapshot->obstacle_version(),
+          result.snapshot->distance_field());
+        RCLCPP_INFO(
+          get_logger(),
+          "offline coarse guidance attached: surfaces=%zu ratio=%" PRId64,
+          result.snapshot->coarse_terrain()->surfaces().size(),
+          result.snapshot->coarse_terrain()->resolution_ratio());
+      } else {
+        RCLCPP_WARN(
+          get_logger(),
+          "offline coarse guidance build produced no usable coarse map; "
+          "continuing with fine-only planning");
+      }
+    } catch (const std::exception & exception) {
+      RCLCPP_WARN(
+        get_logger(),
+        "offline coarse guidance attachment failed; continuing with fine-only "
+        "planning: %s", exception.what());
+    }
   }
   WarmGraphSearch(*result.snapshot);
   if (!snapshot_store_ || !snapshot_store_->TryPublish(result.snapshot)) {
@@ -2362,6 +2428,9 @@ void GridGlobalPlanner::StopThreads()
   terrain_visualization_callback_group_.reset();
   if (perception_timer_) {
     perception_timer_->cancel();
+  }
+  if (planning_readiness_timer_) {
+    planning_readiness_timer_->cancel();
   }
   if (expiry_timer_) {
     expiry_timer_->cancel();
@@ -3213,6 +3282,68 @@ bool GridGlobalPlanner::TerrainSourceReady(std::string * detail)
   return scene_source_gate_.CheckBoundSource(latest.get(), detail);
 }
 
+bool GridGlobalPlanner::PlanningSourceReady(std::string * detail)
+{
+  if (config_.offline.enabled && !static_map_ready_.load(std::memory_order_relaxed)) {
+    if (detail) {
+      *detail = "offline static map is not ready";
+    }
+    return false;
+  }
+  std::string source_detail;
+  if (!TerrainSourceReady(detail ? &source_detail : nullptr)) {
+    if (detail) {
+      *detail = "terrain source is not ready for live planning: " + source_detail;
+    }
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::pair<const char *, const char *>> GridGlobalPlanner::PlanningSnapshotFailure(
+  const MapSnapshot * snapshot) const
+{
+  if (!snapshot || !snapshot->IsReady() || !snapshot->fine_terrain()) {
+    return std::make_pair(kResultNotReady, "no usable terrain snapshot");
+  }
+  if (snapshot->fine_terrain()->frame_id() != config_.global_frame) {
+    return std::make_pair(kResultFrameMismatch, "snapshot frame does not match ros.global_frame");
+  }
+  if (!snapshot->HasReadyDistanceField() || !snapshot->distance_field() ||
+    !snapshot->distance_field()->ready())
+  {
+    return std::make_pair(kResultNotReady, "pinned distance field is not ready");
+  }
+  return std::nullopt;
+}
+
+void GridGlobalPlanner::PublishPlanningReadiness()
+{
+  std::string detail;
+  if (!PlanningSourceReady(&detail)) {
+    std::string code = "source_unverified";
+    if (detail == "offline static map is not ready") {
+      code = "waiting_static_map";
+    } else if (detail.find("old Grid terrain is no longer the current source") != std::string::npos) {
+      code = "source_mismatch";
+    }
+    planner_diagnostics_->publish(false, {code, detail});
+    return;
+  }
+  const auto snapshot = snapshot_store_ ? snapshot_store_->AcquireLatest() : nullptr;
+  if (const auto failure = PlanningSnapshotFailure(snapshot.get())) {
+    const std::string message = failure->second;
+    std::string code = failure->first;
+    if (code == kResultNotReady) {
+      code = message == "pinned distance field is not ready" ?
+        "waiting_distance_field" : "waiting_terrain";
+    }
+    planner_diagnostics_->publish(false, {code, message});
+    return;
+  }
+  planner_diagnostics_->publish(true, {"ready", ""});
+}
+
 void GridGlobalPlanner::OnPerceptionTimer()
 {
   if (shutting_down_.load(std::memory_order_relaxed) ||
@@ -3962,6 +4093,8 @@ std::string BuildRequestMetricsJson(const RequestMetricsInput & input)
   out << "\"status\":" << JsonString(input.search_status);
   out << ",\"detail\":" << JsonString(input.search_detail);
   out << ",\"expanded_nodes\":" << input.search.expanded_nodes;
+  out << ",\"wheel_outside_corridor_rejections\":"
+      << input.search.wheel_outside_corridor_rejections;
   out << ",\"unique_states\":" << input.search.unique_states;
   out << ",\"sampled_poses\":" << input.search.sampled_poses;
   out << ",\"support_evaluations\":" << input.search.support_evaluations;
@@ -4235,35 +4368,18 @@ void GridGlobalPlanner::RunPlanningJob(const PlanningJob & job)
   // and job_mutex_ have been released.
   auto report_finished = [&](const std::string & final_class,
       const std::string & detail) {
-      if (final_class == kResultSuccess) {
-        double path_length_m = 0.0;
-        for (std::size_t index = 1; index < result->path.poses.size(); ++index) {
-          const auto & previous = result->path.poses[index - 1].pose.position;
-          const auto & current = result->path.poses[index].pose.position;
-          path_length_m += std::hypot(
-            current.x - previous.x, current.y - previous.y, current.z - previous.z);
+      if (final_class != kResultDeactivated) {
+        std::string code;
+        if (final_class == "invalid_request") {
+          switch (last_search.unresolved_endpoint) {
+            case UnresolvedTerrainEndpoint::kStart: code = "start_projection_failed"; break;
+            case UnresolvedTerrainEndpoint::kGoal: code = "goal_projection_failed"; break;
+            case UnresolvedTerrainEndpoint::kBoth: code = "start_goal_projection_failed"; break;
+            case UnresolvedTerrainEndpoint::kNone: break;
+          }
         }
-        RCLCPP_INFO(
-          get_logger(),
-          "plan succeeded: path_length_m=%.3f planning_time_sec=%.6f "
-          "path_poses=%zu backend=%s kinematic_checked=%s",
-          path_length_m, finished_elapsed_sec, result->path.poses.size(),
-          config_.search_backend.c_str(),
-          config_.search_backend == "graph_a_star" ? "false" : "true");
-      } else if (final_class != kResultDeactivated && final_class != kResultCanceled) {
-        // The result class alone cannot distinguish a stale goal stamp from a
-        // pose that failed to resolve, and downstream callers only log the
-        // class. Print the resolver's own detail here so the cause of an
-        // invalid_start / invalid_goal is recoverable from the run log. A
-        // successful deactivation (empty path) is not a failure and is skipped.
-        RCLCPP_ERROR(
-          get_logger(),
-          "plan failed: result_class=%s detail=%s planning_time_sec=%.6f "
-          "request_id=%" PRIu64 " goal_seq=%" PRIu64 " backend=%s",
-          final_class.c_str(), detail.c_str(), finished_elapsed_sec,
-          static_cast<std::uint64_t>(job.request_id),
-          static_cast<std::uint64_t>(job.goal_seq),
-          config_.search_backend.c_str());
+        planner_diagnostics_->record(job.request_id, job.goal_seq, final_class,
+          {code, detail}, finished_elapsed_sec, &result->path);
       }
       PublishDiagnostics(
         job.request_id, job.goal_seq, "finished", final_class,
@@ -4301,6 +4417,49 @@ void GridGlobalPlanner::RunPlanningJob(const PlanningJob & job)
       PublishStage(
         job.request_id, job.goal_seq, "finished", finished_elapsed_sec,
         expansions, final_class);
+      // Rebuild and render the traced corridors after terminal delivery and
+      // metric publication, using the same snapshot pinned for search.
+      if (search_corridor_publisher_) {
+        try {
+          PublishSearchCorridors(
+            diagnostic_snapshot.get(), last_search, job.request_id,
+            final_class == kResultSuccess);
+        } catch (const std::exception & exception) {
+          RCLCPP_WARN(
+            get_logger(),
+            "search corridor diagnostic publication failed: %s",
+            exception.what());
+        }
+      }
+      if (final_class != kResultDeactivated) {
+        // Keep one concise terminal event per completed request. Detailed
+        // search statistics remain on /metrics and the stage topic.
+        const char * detail_text = detail.empty() ? "none" : detail.c_str();
+        if (final_class == kResultSuccess) {
+          RCLCPP_INFO(
+            get_logger(),
+            "plan succeeded: request_id=%" PRIu64
+            " backend=%s planning_time_sec=%.6f",
+            static_cast<std::uint64_t>(job.request_id),
+            config_.search_backend.c_str(), finished_elapsed_sec);
+        } else if (final_class == kResultCanceled) {
+          RCLCPP_INFO(
+            get_logger(),
+            "plan failed: request_id=%" PRIu64
+            " backend=%s planning_time_sec=%.6f result_class=%s detail=%s",
+            static_cast<std::uint64_t>(job.request_id),
+            config_.search_backend.c_str(), finished_elapsed_sec,
+            final_class.c_str(), detail_text);
+        } else {
+          RCLCPP_ERROR(
+            get_logger(),
+            "plan failed: request_id=%" PRIu64
+            " backend=%s planning_time_sec=%.6f result_class=%s detail=%s",
+            static_cast<std::uint64_t>(job.request_id),
+            config_.search_backend.c_str(), finished_elapsed_sec,
+            final_class.c_str(), detail_text);
+        }
+      }
     };
 
   auto finish = [&](bool success, const std::string & result_class,
@@ -4420,22 +4579,9 @@ void GridGlobalPlanner::RunPlanningJob(const PlanningJob & job)
       return;
     }
 
-    if (config_.offline.enabled &&
-      !static_map_ready_.load(std::memory_order_relaxed))
-    {
-      // A request that beats the one-shot static builder fails closed instead
-      // of waiting on the worker or inventing an empty terrain.
-      finish(false, kResultNotReady, "offline static map is not ready");
+    if (!PlanningSourceReady(&detail)) {
+      finish(false, kResultNotReady, detail);
       return;
-    }
-    {
-      std::string source_detail;
-      if (!TerrainSourceReady(&source_detail)) {
-        finish(
-          false, kResultNotReady,
-          "terrain source is not ready for live planning: " + source_detail);
-        return;
-      }
     }
     PublishStage(
       job.request_id, job.goal_seq, "acquiring_snapshot", 0.0, 0,
@@ -4444,21 +4590,11 @@ void GridGlobalPlanner::RunPlanningJob(const PlanningJob & job)
     // shared_ptr keeps the whole search/validation chain on one immutable map.
     const auto snapshot = snapshot_store_ ? snapshot_store_->AcquireLatest() :
       nullptr;
-    if (!snapshot || !snapshot->IsReady() || !snapshot->fine_terrain()) {
-      finish(false, kResultNotReady, "no usable terrain snapshot");
-      return;
+    if (snapshot && snapshot->IsReady() && snapshot->fine_terrain()) {
+      diagnostic_snapshot = snapshot;
     }
-    diagnostic_snapshot = snapshot;
-    if (snapshot->fine_terrain()->frame_id() != config_.global_frame) {
-      finish(
-        false, kResultFrameMismatch,
-        "snapshot frame does not match ros.global_frame");
-      return;
-    }
-    if (!snapshot->HasReadyDistanceField() || !snapshot->distance_field() ||
-      !snapshot->distance_field()->ready())
-    {
-      finish(false, kResultNotReady, "pinned distance field is not ready");
+    if (const auto failure = PlanningSnapshotFailure(snapshot.get())) {
+      finish(false, failure->first, failure->second);
       return;
     }
 
@@ -4475,7 +4611,7 @@ void GridGlobalPlanner::RunPlanningJob(const PlanningJob & job)
       job.request_id, job.goal_seq, "searching", 0.0, 0,
       "in_progress");
     const auto search_start = std::chrono::steady_clock::now();
-    SearchResult search;
+    SearchResult & search = last_search;
     if (config_.search_backend == "graph_a_star") {
       GraphSearchRequest request;
       request.use_points = true;
@@ -4509,11 +4645,67 @@ void GridGlobalPlanner::RunPlanningJob(const PlanningJob & job)
       request.goal_heading = goal_heading;
       request.has_goal_heading = goal_has_heading;
       request.budget = budget;
+      request.record_search_corridors = search_corridor_publisher_ &&
+        search_corridor_publisher_->get_subscription_count() > 0;
+      std::string graph_guidance_stage;
+      if (config_.search.enable_graph_guided_fast_path &&
+        budget.max_samples > kGraphGuidanceSampleReserve)
+      {
+        // Use the already-prewarmed graph cache only as a candidate route for
+        // one fine corridor. The graph result is never published or executed,
+        // and its fixed reservation is removed from the normal sample budget
+        // regardless of whether it succeeds.
+        SearchBudget guidance_budget = budget;
+        guidance_budget.has_deadline = true;
+        const auto guidance_deadline =
+          std::chrono::steady_clock::now() + kGraphGuidanceDeadline;
+        guidance_budget.deadline = budget.has_deadline ?
+          std::min(guidance_deadline, budget.deadline) : guidance_deadline;
+        guidance_budget.max_samples = kGraphGuidanceSampleReserve;
+        GraphSearchRequest guidance_request;
+        guidance_request.use_points = true;
+        guidance_request.nearest_layer = true;
+        guidance_request.start_point = start;
+        guidance_request.goal_point = goal_position;
+        guidance_request.start_point.z -= config_.vehicle.base_contact_height_m;
+        guidance_request.goal_point.z -= config_.vehicle.base_contact_height_m;
+        guidance_request.budget = guidance_budget;
+        const auto guidance_start = std::chrono::steady_clock::now();
+        const SearchResult guidance = graph_search_.Search(
+          *snapshot, *snapshot->distance_field(), guidance_request);
+        {
+          std::ostringstream stage;
+          stage << "graph_guidance_" << (guidance.ok() ? "ok" : "failed") <<
+            "_points=" << guidance.path.size() << "_ms=" <<
+            std::fixed << std::setprecision(3) << DurationToMs(
+            std::chrono::steady_clock::now() - guidance_start);
+          graph_guidance_stage = stage.str();
+        }
+        request.budget.max_samples -= kGraphGuidanceSampleReserve;
+        if (guidance.ok() &&
+          guidance.path.size() >= kGraphGuidanceMinPathPoints)
+        {
+          std::vector<Point3> points;
+          points.reserve(guidance.path.size());
+          for (const auto & pose : guidance.path) {
+            Point3 point = pose.position;
+            point.z += config_.vehicle.base_contact_height_m;
+            if (point.IsFinite()) {
+              points.push_back(point);
+            }
+          }
+          if (points.size() >= kGraphGuidanceMinPathPoints) {
+            request.graph_guidance = std::move(points);
+          }
+        }
+      }
       search = planner.Search(*snapshot, request);
+      if (!graph_guidance_stage.empty()) {
+        search.stages.push_back(std::move(graph_guidance_stage));
+      }
     }
     search_ms = DurationToMs(std::chrono::steady_clock::now() - search_start);
     search_stats = search.stats;
-    last_search = search;
     search_status = SearchStatusToString(search.status);
     search_detail = search.detail;
     expansions = search.stats.expanded_nodes;
@@ -5276,10 +5468,10 @@ void GridGlobalPlanner::PublishCoarse(const MapSnapshot & snapshot)
   marker.color.g = 0.8F;
   marker.color.b = 0.2F;
 
-  // Display-only fallback: the offline planner intentionally creates its
-  // MapSnapshot with a null coarse map. Build a transient coarse summary from
-  // the immutable fine terrain just for this marker; never write it back to the
-  // snapshot or use it for planning.
+  // Display-only fallback for snapshots without a pinned coarse summary (the
+  // legacy fine-only path or coarse guidance disabled). Build a transient coarse
+  // summary from the immutable fine terrain just for this marker; never write it
+  // back to the snapshot.
   std::shared_ptr<const CoarseTerrainMap> coarse = snapshot.coarse_terrain();
   if (!coarse && snapshot.fine_terrain()) {
     coarse = OverlayCoarseTerrain(
@@ -5413,6 +5605,131 @@ void GridGlobalPlanner::PublishCorridor(
   }
   markers.markers.push_back(route_marker);
   corridor_publisher_->publish(markers);
+}
+
+void GridGlobalPlanner::PublishSearchCorridors(
+  const MapSnapshot * snapshot, const SearchResult & search,
+  std::uint64_t request_id, bool committed)
+{
+  using Marker = visualization_msgs::msg::Marker;
+  visualization_msgs::msg::MarkerArray markers;
+  Marker prototype;
+  prototype.header.frame_id = config_.global_frame;
+  prototype.header.stamp = get_clock()->now();
+  prototype.pose.orientation.w = 1.0;
+  Marker clear = prototype;
+  clear.action = Marker::DELETEALL;
+  markers.markers.push_back(std::move(clear));
+  if (!snapshot || !snapshot->fine_terrain() || !snapshot->coarse_terrain() ||
+    search.search_corridors.empty())
+  {
+    search_corridor_publisher_->publish(markers);
+    return;
+  }
+
+  const auto point_message = [](const Point3 & point) {
+      geometry_msgs::msg::Point message;
+      message.x = point.x;
+      message.y = point.y;
+      message.z = point.z;
+      return message;
+    };
+  const auto & terrain = *snapshot->fine_terrain();
+  const auto & coarse = *snapshot->coarse_terrain();
+  const CorridorBuilder builder(config_.search.corridor);
+  const bool compare_fallback = committed && search.fine_fallback && search.path.size() > 1;
+  if (compare_fallback) {
+    Marker path = prototype;
+    path.ns = "full_search_path";
+    path.type = Marker::LINE_STRIP;
+    path.scale.x = 0.06;
+    path.color.r = 0.12F;
+    path.color.g = 0.55F;
+    path.color.b = 1.0F;
+    path.color.a = 1.0F;
+    path.points.reserve(search.path.size());
+    for (const auto & pose : search.path) {
+      path.points.push_back(point_message(pose.position));
+    }
+    markers.markers.push_back(std::move(path));
+  }
+
+  constexpr std::size_t kMaxCellsPerRoute = 20'000;
+  for (const auto & trace : search.search_corridors) {
+    const Corridor corridor = builder.BuildAroundCoarseRoute(
+      terrain, coarse, trace.coarse_route, trace.margin_m,
+      trace.start_turnaround);
+    if (corridor.cells.empty()) {
+      continue;
+    }
+    const std::string route_name = "coarse_route_" + std::to_string(trace.route_index + 1);
+    Marker cells = prototype;
+    cells.ns = route_name;
+    cells.type = Marker::CUBE_LIST;
+    cells.scale.x = terrain.resolution();
+    cells.scale.y = terrain.resolution();
+    cells.scale.z = 0.025;
+    const bool first_color = trace.route_index % 2 == 0;
+    cells.color.r = first_color ? 1.0F : 0.0F;
+    cells.color.g = first_color ? 0.68F : 0.82F;
+    cells.color.b = first_color ? 0.12F : 0.68F;
+    cells.color.a = 0.32F;
+    const std::size_t cap = config_.max_corridor_visualization_cells == 0 ?
+      kMaxCellsPerRoute :
+      std::min(kMaxCellsPerRoute, config_.max_corridor_visualization_cells);
+    const std::size_t stride = 1 + (corridor.cells.size() - 1) / cap;
+    for (std::size_t i = 0; i < corridor.cells.size(); i += stride) {
+      const auto & cell = corridor.cells[i];
+      Point3 center = FineCellCenter(cell, terrain.origin_x(), terrain.origin_y(), terrain.resolution());
+      if (const auto * ids = terrain.FindNodesInCell(cell); ids && !ids->empty()) {
+        if (const auto * node = terrain.FindNode(ids->front())) {
+          center.z = node->representative.z;
+        }
+      }
+      center.z += 0.04;
+      cells.points.push_back(point_message(center));
+    }
+
+    const auto exit = compare_fallback ?
+      FindFirstSearchCorridorExit(terrain, corridor, search.path) : std::nullopt;
+    Marker label = prototype;
+    label.ns = route_name;
+    label.id = 1;
+    label.type = Marker::TEXT_VIEW_FACING;
+    label.scale.z = 0.22;
+    label.color = cells.color;
+    label.color.a = 1.0F;
+    label.pose.position = exit ? point_message(exit->contact) : cells.points.front();
+    label.pose.position.z += 0.45 + 0.25 * static_cast<double>(trace.route_index % 2);
+    std::ostringstream text;
+    text << "request " << request_id << " | route " << trace.route_index + 1
+         << " | " << std::fixed << std::setprecision(2) << trace.margin_m << " m | "
+         << SearchStatusToString(trace.status);
+    if (exit) {
+      const auto * wheel = WheelIndexToString(static_cast<WheelIndex>(exit->wheel_index));
+      std::ostringstream exit_text;
+      exit_text << std::fixed << std::setprecision(2) << exit->distance_m;
+      text << " | " << wheel << " exits at " << exit_text.str() << " m";
+      Marker mark = prototype;
+      mark.ns = route_name;
+      mark.id = 2;
+      mark.type = Marker::SPHERE;
+      mark.pose.position = point_message(exit->contact);
+      mark.pose.position.z += 0.13;
+      mark.scale.x = mark.scale.y = mark.scale.z = 0.23;
+      mark.color.r = mark.color.a = 1.0F;
+      markers.markers.push_back(std::move(mark));
+    } else if (compare_fallback) {
+      text << " | no exit on fallback path";
+    }
+    if (corridor.truncated) {
+      text << " | corridor truncated";
+    }
+    label.text = text.str();
+    markers.markers.push_back(std::move(cells));
+    markers.markers.push_back(std::move(label));
+  }
+  search_corridor_publisher_->publish(markers);
 }
 
 void GridGlobalPlanner::PublishCost(const std::vector<PathPose> & path)
@@ -5564,7 +5881,9 @@ void GridGlobalPlanner::PublishEmptyPath()
 
 void GridGlobalPlanner::WarmGraphSearch(const MapSnapshot & snapshot)
 {
-  if (config_.search_backend != "graph_a_star") {
+  if (config_.search_backend != "graph_a_star" &&
+    !config_.search.enable_graph_guided_fast_path)
+  {
     return;
   }
   const SearchStatus status = graph_search_.Prepare(snapshot, SearchBudget{});

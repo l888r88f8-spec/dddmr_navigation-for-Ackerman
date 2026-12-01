@@ -11,6 +11,7 @@ find_package(rclcpp_action REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -35,6 +36,7 @@ set(dependencies
   rclcpp_lifecycle
   rclcpp_components
   std_msgs
+  diagnostic_msgs
   std_srvs
   sensor_msgs
   visualization_msgs
@@ -54,6 +56,7 @@ set(dependencies
 
 include_directories(
   include
+  ${dddmr_sys_core_INCLUDE_DIRS}
   ${PCL_INCLUDE_DIRS}
 )
 

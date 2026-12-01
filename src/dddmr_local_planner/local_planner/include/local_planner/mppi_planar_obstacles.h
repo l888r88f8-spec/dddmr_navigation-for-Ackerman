@@ -33,10 +33,16 @@ constexpr double kMppiPlanarMaxObstacleZ = 0.60;
 
 // Shared height-band predicate: both edges are inclusive, and a NaN or
 // infinite height is outside the band.
+MPPI_PLANAR_HD inline bool mppiPlanarObstacleBandContains(
+  const double plane_z, const double min_z, const double max_z)
+{
+  return plane_z >= min_z && plane_z <= max_z;
+}
+
 MPPI_PLANAR_HD inline bool mppiPlanarObstacleBandContains(const double plane_z)
 {
-  return plane_z >= kMppiPlanarMinObstacleZ &&
-         plane_z <= kMppiPlanarMaxObstacleZ;
+  return mppiPlanarObstacleBandContains(
+    plane_z, kMppiPlanarMinObstacleZ, kMppiPlanarMaxObstacleZ);
 }
 
 // Boundary inclusive, conservative 1e-6 m tolerance shared by the CPU and CUDA
@@ -185,6 +191,8 @@ MPPI_PLANAR_HD inline MppiPlanarAabb mppiPlanarBodyAabb(
 struct MppiPlanarObstacleGridConfig
 {
   double cell_size = 0.20;
+  double min_obstacle_z = kMppiPlanarMinObstacleZ;
+  double max_obstacle_z = kMppiPlanarMaxObstacleZ;
 };
 
 struct MppiPlanarDistanceFieldView

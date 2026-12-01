@@ -37,7 +37,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'map_path',
-            default_value='/home/robot/map/hesai_indoor',
+            default_value='/home/robot/map/hesai_sim2',
             description='Directory containing GlobalMap.pcd and GroundMap.pcd.',
         ),
         DeclareLaunchArgument(

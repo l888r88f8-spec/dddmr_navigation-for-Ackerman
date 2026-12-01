@@ -48,23 +48,37 @@ int main(int argc, char** argv){
 
   auto node_tg = std::make_shared<trajectory_generators::Trajectory_Generators_ROS>("trajectory_generators");
   auto node_mc = std::make_shared<mpc_critics::MPC_Critics_ROS>("mpc_critics");
-  auto node_p3 = std::make_shared<perception_3d::Perception3D_ROS>("perception_3d_local");
-  auto node_rb = std::make_shared<recovery_behaviors::Recovery_Behaviors_ROS>("recovery_behaviors", node_p3, node_mc, node_tg);
   auto node_lp = std::make_shared<local_planner::Local_Planner>("local_planner");
   auto node_gpm = std::make_shared<p2p_move_base::P2PGlobalPlanManager>("global_plan_manager");
   auto node_p2p = std::make_shared<p2p_move_base::P2PMoveBase>("p2p_move_base");
 
+  const bool need_local_perception = node_lp->requiresLocalPerception();
+  const bool need_recovery_behaviors = node_p2p->requiresRecoveryBehaviors();
+  std::shared_ptr<perception_3d::Perception3D_ROS> node_p3;
+  std::shared_ptr<recovery_behaviors::Recovery_Behaviors_ROS> node_rb;
+  if(need_local_perception || need_recovery_behaviors){
+    node_p3 = std::make_shared<perception_3d::Perception3D_ROS>("perception_3d_local");
+    executor.add_node(node_p3);
+  }
+  if(need_recovery_behaviors){
+    node_rb = std::make_shared<recovery_behaviors::Recovery_Behaviors_ROS>(
+      "recovery_behaviors", node_p3, node_mc, node_tg);
+    executor.add_node(node_rb);
+  }
+
   executor.add_node(node_tg);
   executor.add_node(node_mc);
-  executor.add_node(node_p3);
   executor.add_node(node_lp);
-  executor.add_node(node_rb);
   executor.add_node(node_gpm);
   executor.add_node(node_p2p);
   node_tg->initial();
   node_mc->initial();
-  node_p3->initial();
-  node_rb->initial();
+  if(node_p3){
+    node_p3->initial();
+  }
+  if(node_rb){
+    node_rb->initial();
+  }
   node_lp->initial(node_p3, node_mc, node_tg);
   node_gpm->initial();
   node_p2p->initial(node_lp, node_gpm);

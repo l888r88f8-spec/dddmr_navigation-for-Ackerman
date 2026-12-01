@@ -55,6 +55,13 @@ constexpr double kMaximumStartGoalDistance = 9.0;
 constexpr double kRejoinPositionTolerance = 0.22;
 constexpr double kRejoinYawTolerance = 0.22;
 constexpr double kRouteEndpointTolerance = kRejoinPositionTolerance + 0.03;
+constexpr double kRejoinOvershootAlong = 0.15;
+constexpr double kRejoinOvershootLateral = 1.0;
+constexpr double kRejoinOvershootYaw = 0.75;
+constexpr double kRejoinFarOvershootAlong = 0.50;
+constexpr int kMaxBrakeToForwardCycles = 6;
+constexpr int kMaxBrakingCycles = 6;
+constexpr int kMaxReverseBrakeCycles = 6;
 constexpr double kSearchTerminalPositionTolerance = 0.18;
 constexpr double kSearchTerminalYawTolerance = 0.20;
 constexpr double kReverseLandingPositionTolerance = 0.09;
@@ -231,6 +238,10 @@ void MppiDirectedRetreat::reset()
   reverse_end_ = progress_ = 0;
   direction_ = 0;
   phase_ = Phase::Reverse;
+  brake_to_forward_cycles_ = 0;
+  braking_cycles_ = 0;
+  reverse_brake_cycles_ = 0;
+  far_invalid_cycles_ = 0;
   reason_.clear();
 }
 
@@ -549,8 +560,16 @@ MppiResult MppiDirectedRetreat::compute(
 
   bool route_selected_this_cycle = false;
   if(route_.empty()){
-    if(braking_ && std::abs(measured.vx) < kStopSpeed){
-      braking_ = false;
+    if(braking_){
+      if(std::abs(measured.vx) < kStopSpeed ||
+         braking_cycles_ >= kMaxBrakingCycles)
+      {
+        braking_ = false;
+        braking_cycles_ = 0;
+      }
+      else{
+        ++braking_cycles_;
+      }
     }
     if(!braking_){
       route_selected_this_cycle =
@@ -574,16 +593,49 @@ MppiResult MppiDirectedRetreat::compute(
   // query_stamp and per-voxel observation age also govern validity. A freshly
   // selected route was already fully checked by search this cycle.
   if(!route_selected_this_cycle){
+    const double near_distance = std::max(0.0, config.reverse_revalidate_near_distance);
+    const std::size_t far_limit = std::max<std::size_t>(1, config.reverse_far_invalid_cycles);
+    double checked_arc = 0.0;
+    bool far_invalid_this_cycle = false;
     for(std::size_t i = progress_; i < route_.size(); ++i){
+      if(i > progress_){
+        checked_arc += distance(route_[i - 1], route_[i]);
+      }
       if(!validateRoutePoint(valid, &route_validation_calls_, route_[i])){
+        if(checked_arc <= near_distance || far_limit <= 1){
+          reset();
+          braking_ = true;
+          reason_ = "retained_route_invalid";
+          // Keep recovery authoritative: brake instead of returning no control,
+          // which Local_Planner would surface as a route-blocked replan request.
+          return brakingCommand(current, measured, config, valid);
+        }
+        far_invalid_this_cycle = true;
+        break;
+      }
+    }
+    if(far_invalid_this_cycle){
+      ++far_invalid_cycles_;
+      if(far_invalid_cycles_ >= far_limit){
         reset();
         braking_ = true;
         reason_ = "retained_route_invalid";
-        // Keep recovery authoritative: brake instead of returning no control,
-        // which Local_Planner would surface as a route-blocked replan request.
         return brakingCommand(current, measured, config, valid);
       }
     }
+    else{
+      far_invalid_cycles_ = 0;
+    }
+  }
+
+  if(phase_ == Phase::Reverse && progress_ == 0 && !path.empty() &&
+     std::all_of(
+       path.begin(), path.end(),
+       [](const MppiPathPoint & pt) { return pt.obstacle_free; }))
+  {
+    reset();
+    reason_ = "forward_path_clear";
+    return {};
   }
 
   const auto reverse_endpoint = route_[reverse_end_];
@@ -603,22 +655,64 @@ MppiResult MppiDirectedRetreat::compute(
      (reverse_yaw_aligned || reverse_stopped_at_end))
   {
     phase_ = Phase::BrakeToForward;
+    brake_to_forward_cycles_ = 0;
   }
-  if(phase_ == Phase::BrakeToForward &&
-     std::abs(measured.vx) < kStopSpeed)
-  {
-    phase_ = Phase::FollowBypass;
-    progress_ = reverse_end_;
+  if(phase_ == Phase::BrakeToForward){
+    if(std::abs(measured.vx) < kStopSpeed ||
+       brake_to_forward_cycles_ >= kMaxBrakeToForwardCycles)
+    {
+      phase_ = Phase::FollowBypass;
+      progress_ = reverse_end_;
+      brake_to_forward_cycles_ = 0;
+    }
+    else{
+      ++brake_to_forward_cycles_;
+    }
   }
-  if(phase_ == Phase::FollowBypass &&
-     distance(current, reconnect_goal_) < kRejoinPositionTolerance &&
-     std::abs(angle(current.yaw - reconnect_goal_.yaw)) <
-       kRejoinYawTolerance &&
-     distance(current, route_.back()) < kRouteEndpointTolerance)
-  {
-    reset();
-    reason_ = "rejoined";
-    return {};
+  if(phase_ == Phase::Reverse && measured.vx > kStopSpeed){
+    ++reverse_brake_cycles_;
+  }
+  else{
+    reverse_brake_cycles_ = 0;
+  }
+  if(phase_ == Phase::FollowBypass){
+    double nearest = distance(current, route_[progress_]);
+    for(std::size_t j = progress_ + 1;
+        j < route_.size() && j < progress_ + kProgressWindowPoints; ++j)
+    {
+      const double candidate = distance(current, route_[j]);
+      if(candidate < nearest){
+        nearest = candidate;
+        progress_ = j;
+      }
+    }
+    const double dx_goal = current.x - reconnect_goal_.x;
+    const double dy_goal = current.y - reconnect_goal_.y;
+    const double along_goal =
+      std::cos(reconnect_goal_.yaw) * dx_goal +
+      std::sin(reconnect_goal_.yaw) * dy_goal;
+    const double lateral_goal =
+      -std::sin(reconnect_goal_.yaw) * dx_goal +
+      std::cos(reconnect_goal_.yaw) * dy_goal;
+    const double yaw_err_goal =
+      std::abs(angle(current.yaw - reconnect_goal_.yaw));
+    const bool exact_rejoin =
+      distance(current, reconnect_goal_) < kRejoinPositionTolerance &&
+      yaw_err_goal < kRejoinYawTolerance &&
+      distance(current, route_.back()) < kRouteEndpointTolerance;
+    const bool overshot_rejoin =
+      progress_ + 2 >= route_.size() &&
+      along_goal > kRejoinOvershootAlong &&
+      std::abs(lateral_goal) < kRejoinOvershootLateral &&
+      yaw_err_goal < kRejoinOvershootYaw;
+    const bool far_overshot_rejoin =
+      progress_ + 1 >= route_.size() &&
+      along_goal > kRejoinFarOvershootAlong;
+    if(exact_rejoin || overshot_rejoin || far_overshot_rejoin){
+      reset();
+      reason_ = "rejoined";
+      return {};
+    }
   }
 
   reason_ = phase_ == Phase::Reverse ? "reverse" :
@@ -627,9 +721,13 @@ MppiResult MppiDirectedRetreat::compute(
   result.reverse_motion_active = phase_ != Phase::FollowBypass;
   const double cap =
     speed_cap >= 0.0 ? speed_cap : std::numeric_limits<double>::infinity();
+  const double bypass_speed_limit =
+    (std::isfinite(config.reverse_bypass_max_speed) &&
+     config.reverse_bypass_max_speed > 0.0) ?
+    config.reverse_bypass_max_speed : kMaxBypassSpeed;
   const double target_speed = reverse ?
     -std::min(config.reverse_max_speed, cap) :
-    std::min({kMaxBypassSpeed, config.vx_max, cap});
+    std::min({bypass_speed_limit, config.vx_max, cap});
 
   auto pose = current;
   auto previous = measured;
@@ -702,8 +800,11 @@ MppiResult MppiDirectedRetreat::compute(
     // product would latch the first command at exactly zero when odometry
     // reports a tiny residual of the old direction, and because the vehicle
     // never moves, the same residual is measured on every following cycle.
-    if((previous.vx > kStopSpeed && requested < 0.0) ||
-       (previous.vx < -kStopSpeed && requested > 0.0))
+    if((previous.vx > kStopSpeed && requested < 0.0 &&
+        !(phase_ == Phase::Reverse &&
+          reverse_brake_cycles_ > kMaxReverseBrakeCycles)) ||
+       (phase_ != Phase::FollowBypass &&
+        previous.vx < -kStopSpeed && requested > 0.0))
     {
       requested = 0.0;
     }

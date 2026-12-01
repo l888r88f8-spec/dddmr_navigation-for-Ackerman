@@ -420,7 +420,7 @@ void MultiLayerSpinningLidar::cbPreprocessed(const sensor_msgs::msg::PointCloud2
   {
     const auto finished_at = std::chrono::steady_clock::now();
     const double total_ms = std::chrono::duration<double, std::milli>(finished_at - cb_started_at).count();
-    if(total_ms > 5.0){
+    if(enable_detail_log_ && total_ms > 5.0){
       RCLCPP_INFO_THROTTLE(node_->get_logger().get_child(name_), *clock_, 2000,
         "writer-timing cbPreprocessed total=%.3fms lock_wait=%.3fms held=%.3fms points=%zu",
         total_ms,
@@ -463,7 +463,7 @@ void MultiLayerSpinningLidar::updateLethalPointCloud(){
   {
     const double total_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - lethal_started_at).count();
-    if(total_ms > 5.0){
+    if(enable_detail_log_ && total_ms > 5.0){
       RCLCPP_INFO_THROTTLE(node_->get_logger().get_child(name_), *clock_, 2000,
         "writer-timing updateLethal total=%.3fms lethal=%zu", total_ms, current_lethal_->points.size());
     }
@@ -693,7 +693,7 @@ void MultiLayerSpinningLidar::selfMark(){
   {
     const auto finished_at = std::chrono::steady_clock::now();
     const double total_ms = std::chrono::duration<double, std::milli>(finished_at - done_mark_started_at).count();
-    if(total_ms > 5.0){
+    if(enable_detail_log_ && total_ms > 5.0){
       RCLCPP_INFO_THROTTLE(node_->get_logger().get_child(name_), *clock_, 2000,
         "writer-timing selfMark total=%.3fms lock_wait=%.3fms xform=%.3fms cluster=%.3fms loop=%.3fms add=%.3fms clusters=%zu points=%zu",
         total_ms,
@@ -1007,7 +1007,7 @@ void MultiLayerSpinningLidar::selfClear(){
   {
     const auto finished_at = std::chrono::steady_clock::now();
     const double total_ms = std::chrono::duration<double, std::milli>(finished_at - clear_started_at).count();
-    if(total_ms > 5.0){
+    if(enable_detail_log_ && total_ms > 5.0){
       RCLCPP_INFO_THROTTLE(node_->get_logger().get_child(name_), *clock_, 2000,
         "writer-timing selfClear total=%.3fms lock_wait=%.3fms work=%.3fms cleared=%zu window_pts=%zu",
         total_ms,
@@ -1239,7 +1239,7 @@ void MultiLayerSpinningLidar::pubUpdateLoop()
   {
     const auto finished_at = std::chrono::steady_clock::now();
     const double total_ms = std::chrono::duration<double, std::milli>(finished_at - pub_started_at).count();
-    if(total_ms > 5.0){
+    if(enable_detail_log_ && total_ms > 5.0){
       RCLCPP_INFO_THROTTLE(node_->get_logger().get_child(name_), *clock_, 2000,
         "writer-timing pubUpdate total=%.3fms lock_wait=%.3fms work=%.3fms ground=%zu",
         total_ms,

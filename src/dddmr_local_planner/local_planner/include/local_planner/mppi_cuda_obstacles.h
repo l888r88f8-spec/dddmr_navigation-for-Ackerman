@@ -32,6 +32,7 @@ struct MppiCudaObstacleConfig
   double evaluation_step = 0.15;
   std::size_t evaluation_max_points = 64;
   bool check_every_obstacle_point = false;
+  bool skip_host_readback = false;
 };
 
 struct MppiCudaObstaclePose
@@ -112,6 +113,14 @@ public:
   // buildMppiPlanarObstacleGrid.
   virtual bool uploadPlanar(
     const MppiPlanarObstacleGrid & grid, std::string & error) = 0;
+
+  // Copies an already-resident GPU 2-D planar obstacle scene (cell_offsets,
+  // points_xy, and optional distance_field) via cudaMemcpyDeviceToDevice,
+  // avoiding host staging / H2D upload while keeping MppiCudaObstacles owning
+  // an isolated device snapshot safe from concurrent producer updates.
+  virtual bool bindPlanarDeviceScene(
+    const MppiPlanarObstacleGridView & device_view,
+    std::string & error) = 0;
 
   // Expands every candidate from the local zero pose (x=y=z=0, yaw=0) in the
   // frozen plane, queries the same 2-D grid geometry as the CPU path, and

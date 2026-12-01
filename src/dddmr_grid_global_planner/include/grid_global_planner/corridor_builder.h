@@ -35,10 +35,32 @@ struct CorridorOptions
   double margin_step_m{0.20};
   std::size_t max_enlargements{3};
 
+  // Forward-only start turnaround augmentation. When positive, a coarse-route
+  // corridor is augmented with a circular neighborhood around the request start
+  // if the route's stable initial tangent is more than 90 degrees away from the
+  // vehicle heading and reverse motion is disabled. Zero disables the
+  // augmentation so the unchanged corridor policy remains available for a
+  // controlled comparison.
+  double start_turnaround_radius_m{4.0};
+
   // Safety budget for one read-only corridor view. If exceeded the corridor is
   // marked truncated and the search must fall back instead of assuming complete
   // coverage.
   std::size_t max_corridor_cells{2'000'000};
+};
+
+// Inputs for the optional start turnaround augmentation. The default context
+// deliberately disables the augmentation so the four-argument corridor
+// overload keeps its previous behavior.
+struct CorridorStartTurnaround
+{
+  Point3 start{};
+  double start_heading{0.0};
+  // True when the caller permits reverse motion. A forward-only search is the
+  // only case that needs the turnaround neighborhood.
+  bool allow_reverse{true};
+  // Radius captured at search time so diagnostics reconstruct the exact mask.
+  double radius_m{0.0};
 };
 
 // One read-only fine-cell corridor. No terrain data is copied.
@@ -72,11 +94,29 @@ public:
     const std::vector<CoarseSurfaceId> & route,
     double margin_m) const;
 
-  // Builds a corridor around projected route poses.
+  // Same as above, with the optional forward-only start turnaround mask. The
+  // augmentation is applied only when reverse is disabled, the stable initial
+  // tangent of the coarse route is more than 90 degrees away from the start
+  // heading, and the base route corridor is non-empty. The output flag reports
+  // whether the circular start neighborhood was actually merged.
+  Corridor BuildAroundCoarseRoute(
+    const TerrainSnapshot & terrain,
+    const CoarseTerrainMap & coarse,
+    const std::vector<CoarseSurfaceId> & route,
+    double margin_m,
+    const CorridorStartTurnaround & start_turnaround,
+    bool * start_turnaround_applied = nullptr) const;
+
+  // Builds a corridor around projected route poses. The optional center/radius
+  // adds the same bounded circular start turnaround mask used by the coarse
+  // route builder. A null center or non-positive radius keeps the legacy
+  // behavior exactly.
   Corridor BuildAroundPoses(
     const TerrainSnapshot & terrain,
     const std::vector<Point3> & poses,
-    double margin_m) const;
+    double margin_m,
+    const Point3 * start_turnaround_center = nullptr,
+    double start_turnaround_radius_m = 0.0) const;
 
   // Builds a corridor around one fine-cell path.
   Corridor BuildAroundCells(
@@ -88,7 +128,10 @@ private:
   Corridor BuildFromCells(
     const TerrainSnapshot & terrain,
     const std::vector<FineCellIndex> & seeds,
-    double margin_m) const;
+    double margin_m,
+    const Point3 * start_turnaround_center = nullptr,
+    double start_turnaround_radius_m = 0.0,
+    bool * start_turnaround_applied = nullptr) const;
 
   CorridorOptions options_;
 };

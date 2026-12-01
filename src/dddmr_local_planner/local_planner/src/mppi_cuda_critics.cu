@@ -27,6 +27,7 @@ struct GpuPoint
   double yaw;
   double obstacle_clearance;
   unsigned int in_collision;
+  unsigned int collision_evaluated;
 };
 
 struct GpuPointView
@@ -40,7 +41,7 @@ struct GpuPointView
       const auto & point = rollout[index];
       return GpuPoint{
         point.x, point.y, point.yaw, point.obstacle_clearance,
-        point.in_collision};
+        point.in_collision, point.collision_evaluated};
     }
     return packed[index];
   }
@@ -56,6 +57,24 @@ struct GpuPathPoint
   unsigned int obstacle_free;
 };
 
+struct GpuPathPointF
+{
+  float x;
+  float y;
+  float yaw;
+  unsigned int obstacle_free;
+};
+
+struct GpuPathSegmentF
+{
+  float start_x;
+  float start_y;
+  float dx;
+  float dy;
+  float inv_len_sq;
+  float inv_len;
+};
+
 struct GpuTrajectory
 {
   unsigned long long point_offset;
@@ -65,6 +84,36 @@ struct GpuTrajectory
   unsigned long long control_offset;
   unsigned int control_count;
   unsigned int padding;
+};
+
+struct GpuTrajectoryView
+{
+  const GpuTrajectory * packed;
+  const std::size_t * point_offsets;
+  const std::size_t * point_counts;
+  const std::size_t * probe_offsets;
+  const std::size_t * probe_counts;
+  const std::size_t * control_offsets;
+
+  __device__ GpuTrajectory operator[](const unsigned int candidate) const
+  {
+    if(packed != nullptr) {
+      return packed[candidate];
+    }
+    GpuTrajectory t{};
+    const std::size_t cnt = point_counts != nullptr ? point_counts[candidate] : 0ull;
+    t.point_offset = point_offsets != nullptr ?
+      static_cast<unsigned long long>(point_offsets[candidate]) : 0ull;
+    t.point_count = static_cast<unsigned int>(cnt);
+    t.probe_offset = probe_offsets != nullptr ?
+      static_cast<unsigned long long>(probe_offsets[candidate]) : 0ull;
+    t.probe_count = (probe_counts != nullptr && cnt > 0ull) ?
+      static_cast<unsigned int>(probe_counts[candidate]) : 0u;
+    t.control_offset = control_offsets != nullptr ?
+      static_cast<unsigned long long>(control_offsets[candidate]) : 0ull;
+    t.control_count = static_cast<unsigned int>(cnt);
+    return t;
+  }
 };
 
 struct GpuParams
@@ -135,6 +184,32 @@ struct GpuParams
   int prefer_forward_power;
   double prefer_forward_weight;
   double prefer_forward_threshold_to_consider;
+
+  int post_process_enabled;
+  int use_fp32_path_search;
+  unsigned int segment_count;
+  int start_offset_valid;
+  float start_signed_offset;
+
+  int bypass_target_valid;
+  int bypass_exit_observed;
+  double bypass_entry_x;
+  double bypass_entry_y;
+  double bypass_entry_dir_x;
+  double bypass_entry_dir_y;
+  double bypass_exit_x;
+  double bypass_exit_y;
+  double bypass_exit_dir_x;
+  double bypass_exit_dir_y;
+  double bypass_body_radius;
+  unsigned long long bypass_command_index;
+
+  int goal_approach_active;
+  double goal_approach_weight;
+  double goal_offset_map_x;
+  double goal_offset_map_y;
+  double goal_tolerance;
+  double planner_xy_from_plane[4];
 };
 
 struct GpuOutput
@@ -142,6 +217,10 @@ struct GpuOutput
   double cost;
   double term[8];
   int fail;
+  int bypass_side;
+  int collision_free;
+  int bypass_progress;
+  double signed_lateral_progress;
 };
 
 struct GpuDiagnostics
@@ -317,6 +396,241 @@ __device__ unsigned long long nearestPathIndex(
   return nearest;
 }
 
+__device__ unsigned int nearestPathIndexF(
+  const GpuPathPointF * path,
+  const unsigned int path_count,
+  const float x,
+  const float y,
+  const unsigned int start_index)
+{
+  if(path_count == 0u) {
+    return 0u;
+  }
+  unsigned int nearest = start_index < path_count ? start_index : path_count - 1u;
+  float best_squared = __int_as_float(0x7f800000);
+  for(unsigned int i = nearest; i < path_count; ++i) {
+    const float dx = path[i].x - x;
+    const float dy = path[i].y - y;
+    const float squared = dx * dx + dy * dy;
+    if(squared < best_squared) {
+      best_squared = squared;
+      nearest = i;
+    }
+  }
+  return nearest;
+}
+
+__device__ bool projectPointSegmentsF(
+  const GpuPathSegmentF * segments,
+  const unsigned int segment_count,
+  const float x,
+  const float y,
+  float * out_signed_offset)
+{
+  if(segment_count == 0u || !isfinite(x) || !isfinite(y)) {
+    return false;
+  }
+  float closest_distance_squared = __int_as_float(0x7f800000);
+  float closest_signed_offset = 0.0f;
+  for(unsigned int i = 0u; i < segment_count; ++i) {
+    const GpuPathSegmentF seg = segments[i];
+    float proj = ((x - seg.start_x) * seg.dx + (y - seg.start_y) * seg.dy) * seg.inv_len_sq;
+    proj = fminf(1.0f, fmaxf(0.0f, proj));
+    const float ox = x - (seg.start_x + proj * seg.dx);
+    const float oy = y - (seg.start_y + proj * seg.dy);
+    const float dist_sq = ox * ox + oy * oy;
+    const float signed_offset = (seg.dx * oy - seg.dy * ox) * seg.inv_len;
+    if(!isfinite(dist_sq) || !isfinite(signed_offset)) {
+      return false;
+    }
+    if(dist_sq < closest_distance_squared) {
+      closest_distance_squared = dist_sq;
+      closest_signed_offset = signed_offset;
+    }
+  }
+  *out_signed_offset = closest_signed_offset;
+  return true;
+}
+
+__device__ bool isTrajectoryCollisionFreeDevice(
+  const GpuTrajectory & trajectory,
+  const GpuPointView & points,
+  const GpuPointView & probes)
+{
+  if(trajectory.point_count == 0u ||
+    trajectory.point_count != trajectory.control_count)
+  {
+    return false;
+  }
+  for(unsigned int i = 0u; i < trajectory.point_count; ++i) {
+    const GpuPoint pt = points[trajectory.point_offset + i];
+    if(pt.collision_evaluated == 0u || pt.in_collision != 0u) {
+      return false;
+    }
+  }
+  for(unsigned int i = 0u; i < trajectory.probe_count; ++i) {
+    const GpuPoint pt = probes[trajectory.probe_offset + i];
+    if(pt.collision_evaluated == 0u || pt.in_collision != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+__device__ int classifyBypassSideDevice(
+  const GpuTrajectory & trajectory,
+  const GpuPointView & points,
+  const GpuPathSegmentF * segments,
+  const unsigned int segment_count)
+{
+  if(segment_count == 0u || trajectory.point_count == 0u ||
+    trajectory.point_count != trajectory.control_count)
+  {
+    return 0;
+  }
+  float peak_offset = 0.0f;
+  float terminal_offset = 0.0f;
+  for(unsigned int i = 0u; i < trajectory.point_count; ++i) {
+    const GpuPoint pt = points[trajectory.point_offset + i];
+    float signed_offset = 0.0f;
+    if(!projectPointSegmentsF(
+        segments, segment_count,
+        static_cast<float>(pt.x), static_cast<float>(pt.y),
+        &signed_offset))
+    {
+      return 0;
+    }
+    if(fabsf(signed_offset) > fabsf(peak_offset)) {
+      peak_offset = signed_offset;
+    }
+    terminal_offset = signed_offset;
+  }
+  const float metric = 0.7f * peak_offset + 0.3f * terminal_offset;
+  if(!isfinite(metric)) {
+    return 0;
+  }
+  if(metric > 0.10f) {
+    return 1;
+  }
+  if(metric < -0.10f) {
+    return -1;
+  }
+  return 0;
+}
+
+__device__ int evaluateBypassProgressDevice(
+  const GpuParams & p,
+  const GpuTrajectory & trajectory,
+  const GpuPointView & points,
+  const GpuControl * controls,
+  const int side)
+{
+  constexpr double kMinCommandSpeed = 0.05;
+  constexpr double kEarlyForwardDistance = 0.08;
+  constexpr double kMinLateralOffset = 0.08;
+  constexpr double kLateralAdvance = 0.08;
+  const double cleared_lateral_offset = fmax(0.35, 0.7 * p.bypass_body_radius);
+  if(p.bypass_target_valid == 0 || side == 0 || trajectory.point_count == 0u ||
+    !isfinite(p.model_dt) || p.model_dt <= 0.0 ||
+    p.bypass_command_index >= static_cast<unsigned long long>(trajectory.control_count) ||
+    !(controls[trajectory.control_offset + p.bypass_command_index].vx > kMinCommandSpeed))
+  {
+    return 0;
+  }
+  const double horizon_limit = ceil(1.0 / p.model_dt);
+  const unsigned int early_steps = static_cast<unsigned int>(
+    fmin(static_cast<double>(trajectory.point_count), horizon_limit));
+  const GpuPoint early = points[trajectory.point_offset + (early_steps > 0u ? early_steps - 1u : 0u)];
+  if(!(early.x >= kEarlyForwardDistance *
+    fmin(1.0, static_cast<double>(early_steps) * p.model_dt)))
+  {
+    return 0;
+  }
+
+  const double side_sign = static_cast<double>(side);
+  const double out_x = side_sign * (-p.bypass_entry_dir_y);
+  const double out_y = side_sign * p.bypass_entry_dir_x;
+  const double start_side = -(p.bypass_entry_x * out_x + p.bypass_entry_y * out_y);
+  const double start_along = -(p.bypass_entry_x * p.bypass_entry_dir_x +
+    p.bypass_entry_y * p.bypass_entry_dir_y);
+  double previous_along = start_along;
+  double previous_side = start_side;
+  double max_side = start_side;
+  bool crossed_entry = start_along >= 0.0 && start_side >= kMinLateralOffset;
+  if(!crossed_entry) {
+    for(unsigned int i = 0u; i < trajectory.point_count; ++i) {
+      const GpuPoint pt = points[trajectory.point_offset + i];
+      const double rx = pt.x - p.bypass_entry_x;
+      const double ry = pt.y - p.bypass_entry_y;
+      const double along = rx * p.bypass_entry_dir_x + ry * p.bypass_entry_dir_y;
+      const double signed_side = rx * out_x + ry * out_y;
+      if(!isfinite(along) || !isfinite(signed_side)) {
+        return 0;
+      }
+      max_side = fmax(max_side, signed_side);
+      if(previous_along < 0.0 && along >= 0.0) {
+        const double fraction = -previous_along / (along - previous_along);
+        if(previous_side + fraction * (signed_side - previous_side) < kMinLateralOffset) {
+          return 0;
+        }
+        crossed_entry = true;
+        break;
+      }
+      previous_along = along;
+      previous_side = signed_side;
+    }
+  }
+  if(!crossed_entry && max_side < cleared_lateral_offset &&
+    max_side - start_side < kLateralAdvance)
+  {
+    return 0;
+  }
+  const GpuPoint last = points[trajectory.point_offset + trajectory.point_count - 1u];
+  const double ex = last.x - p.bypass_exit_x;
+  const double ey = last.y - p.bypass_exit_y;
+  if(p.bypass_exit_observed != 0 && (crossed_entry || start_along >= 0.0) &&
+    (ex * p.bypass_exit_dir_x + ey * p.bypass_exit_dir_y) > p.bypass_body_radius)
+  {
+    return 2;
+  }
+  return 1;
+}
+
+__device__ double computeGoalApproachDelayDevice(
+  const GpuParams & p,
+  const GpuTrajectory & trajectory,
+  const GpuPointView & points)
+{
+  const double initial_gap = hypot(p.goal_offset_map_x, p.goal_offset_map_y) - p.goal_tolerance;
+  if(!isfinite(initial_gap) || initial_gap <= 0.0 || trajectory.point_count == 0u ||
+    !isfinite(p.model_dt) || p.model_dt <= 0.0)
+  {
+    return 0.0;
+  }
+  constexpr double kGapNormalizationFloor = 0.025;
+  constexpr double kMaxNormalizedGap = 2.0;
+  const double scale = fmax(kGapNormalizationFloor, initial_gap);
+  const unsigned int count = static_cast<unsigned int>(
+    fmin(static_cast<double>(trajectory.point_count), ceil(1.0 / p.model_dt)));
+  if(count == 0u) {
+    return 0.0;
+  }
+  double cost = 0.0;
+  for(unsigned int i = 0u; i < count; ++i) {
+    const GpuPoint pt = points[trajectory.point_offset + i];
+    const double px = p.planner_xy_from_plane[0] * pt.x + p.planner_xy_from_plane[1] * pt.y;
+    const double py = p.planner_xy_from_plane[2] * pt.x + p.planner_xy_from_plane[3] * pt.y;
+    const double dx = p.goal_offset_map_x - px;
+    const double dy = p.goal_offset_map_y - py;
+    if(!isfinite(dx) || !isfinite(dy)) {
+      return kMaxNormalizedGap;
+    }
+    const double gap = fmax(0.0, hypot(dx, dy) - p.goal_tolerance);
+    cost += fmin(gap / scale, kMaxNormalizedGap);
+  }
+  return cost / static_cast<double>(count);
+}
+
 __device__ void scoreConstraint(
   const GpuParams & p,
   const GpuTrajectory & trajectory,
@@ -465,6 +779,7 @@ __device__ void scorePathAlign(
   const GpuTrajectory & trajectory,
   const GpuPointView points,
   const GpuPathPoint * path,
+  const GpuPathPointF * path_f,
   const unsigned int furthest,
   const bool diagnostics_thread,
   GpuDiagnostics * diagnostics,
@@ -502,12 +817,28 @@ __device__ void scorePathAlign(
     point_index < trajectory.point_count; point_index += step)
   {
     const GpuPoint point = points[trajectory.point_offset + point_index];
-    path_search_from = nearestPathIndex(
-      path, p.path_count, point.x, point.y, path_search_from);
-    const GpuPathPoint path_point = path[path_search_from];
-    raw += distance2d(point.x, point.y, path_point.x, path_point.y);
-    if(p.path_align_use_path_orientations != 0) {
-      raw += deviceAbs(shortestAngularDistance(point.yaw, path_point.yaw));
+    if(p.use_fp32_path_search != 0 && path_f != nullptr) {
+      const unsigned int idx_f = nearestPathIndexF(
+        path_f, p.path_count,
+        static_cast<float>(point.x), static_cast<float>(point.y),
+        static_cast<unsigned int>(path_search_from));
+      path_search_from = idx_f;
+      const GpuPathPointF path_point = path_f[idx_f];
+      const float dx = static_cast<float>(point.x) - path_point.x;
+      const float dy = static_cast<float>(point.y) - path_point.y;
+      raw += static_cast<double>(sqrtf(dx * dx + dy * dy));
+      if(p.path_align_use_path_orientations != 0) {
+        raw += deviceAbs(shortestAngularDistance(
+          point.yaw, static_cast<double>(path_point.yaw)));
+      }
+    } else {
+      path_search_from = nearestPathIndex(
+        path, p.path_count, point.x, point.y, path_search_from);
+      const GpuPathPoint path_point = path[path_search_from];
+      raw += distance2d(point.x, point.y, path_point.x, path_point.y);
+      if(p.path_align_use_path_orientations != 0) {
+        raw += deviceAbs(shortestAngularDistance(point.yaw, path_point.yaw));
+      }
     }
     ++count;
   }
@@ -693,7 +1024,8 @@ __device__ void scorePreferForward(
 __global__ void prepareCriticBatchKernel(
   const GpuParams params,
   const GpuPathPoint * path,
-  const GpuTrajectory * trajectories,
+  const GpuPathPointF * path_f,
+  const GpuTrajectoryView trajectories,
   const GpuPointView points,
   const GpuPointView probes,
   unsigned int * furthest,
@@ -704,14 +1036,28 @@ __global__ void prepareCriticBatchKernel(
     return;
   }
   const GpuTrajectory trajectory = trajectories[candidate];
-  unsigned long long search_from = 0ull;
   unsigned int candidate_furthest = 0u;
-  for(unsigned int i = 0; i < trajectory.point_count; ++i) {
-    const GpuPoint point = points[trajectory.point_offset + i];
-    search_from = nearestPathIndex(
-      path, params.path_count, point.x, point.y, search_from);
-    if(search_from > candidate_furthest) {
-      candidate_furthest = static_cast<unsigned int>(search_from);
+  if(params.use_fp32_path_search != 0 && path_f != nullptr) {
+    unsigned int search_from_f = 0u;
+    for(unsigned int i = 0; i < trajectory.point_count; ++i) {
+      const GpuPoint point = points[trajectory.point_offset + i];
+      search_from_f = nearestPathIndexF(
+        path_f, params.path_count,
+        static_cast<float>(point.x), static_cast<float>(point.y),
+        search_from_f);
+      if(search_from_f > candidate_furthest) {
+        candidate_furthest = search_from_f;
+      }
+    }
+  } else {
+    unsigned long long search_from = 0ull;
+    for(unsigned int i = 0; i < trajectory.point_count; ++i) {
+      const GpuPoint point = points[trajectory.point_offset + i];
+      search_from = nearestPathIndex(
+        path, params.path_count, point.x, point.y, search_from);
+      if(search_from > candidate_furthest) {
+        candidate_furthest = static_cast<unsigned int>(search_from);
+      }
     }
   }
   atomicMax(furthest, candidate_furthest);
@@ -737,7 +1083,9 @@ __global__ void prepareCriticBatchKernel(
 __global__ void scoreCriticBatchKernel(
   const GpuParams params,
   const GpuPathPoint * path,
-  const GpuTrajectory * trajectories,
+  const GpuPathPointF * path_f,
+  const GpuPathSegmentF * segments_f,
+  const GpuTrajectoryView trajectories,
   const GpuPointView points,
   const GpuPointView probes,
   const GpuControl * controls,
@@ -780,7 +1128,7 @@ __global__ void scoreCriticBatchKernel(
         break;
       case kPathAlign:
         scorePathAlign(
-          params, trajectory, points, path, global_furthest,
+          params, trajectory, points, path, path_f, global_furthest,
           diagnostics_thread, diagnostics, &cost, term);
         break;
       case kPathFollow:
@@ -801,7 +1149,48 @@ __global__ void scoreCriticBatchKernel(
     }
   }
 
-  GpuOutput output;
+  GpuOutput output{};
+  output.signed_lateral_progress = __longlong_as_double(0x7ff8000000000000ULL);
+  if(params.post_process_enabled != 0) {
+    const bool valid_score = fail == 0 && isfinite(cost) && cost >= 0.0;
+    const bool collision_free = isTrajectoryCollisionFreeDevice(
+      trajectory, points, probes);
+    const int bypass_side = valid_score ?
+      classifyBypassSideDevice(trajectory, points, segments_f, params.segment_count) : 0;
+    output.bypass_side = bypass_side;
+    output.collision_free = (valid_score && collision_free) ? 1 : 0;
+    if(valid_score && params.start_offset_valid != 0 && collision_free &&
+      isfinite(params.model_dt) && params.model_dt > 0.0 && trajectory.point_count > 0u)
+    {
+      const double horizon_steps = fmin(
+        static_cast<double>(trajectory.point_count),
+        fmax(1.0, ceil(1.0 / params.model_dt)));
+      const unsigned int idx = static_cast<unsigned int>(horizon_steps) - 1u;
+      const GpuPoint future_pt = points[trajectory.point_offset + idx];
+      float future_offset = 0.0f;
+      if(projectPointSegmentsF(
+          segments_f, params.segment_count,
+          static_cast<float>(future_pt.x), static_cast<float>(future_pt.y),
+          &future_offset))
+      {
+        output.signed_lateral_progress =
+          static_cast<double>(future_offset) - static_cast<double>(params.start_signed_offset);
+      }
+    }
+    if(valid_score && params.bypass_target_valid != 0 && collision_free && bypass_side != 0) {
+      output.bypass_progress = evaluateBypassProgressDevice(
+        params, trajectory, points, controls, bypass_side);
+    }
+    if(valid_score && params.goal_approach_active != 0 && collision_free &&
+      trajectory.control_count > 0u &&
+      controls[trajectory.control_offset + trajectory.control_count - 1u].vx >= 0.0)
+    {
+      const double arrival_cost = params.goal_approach_weight *
+        computeGoalApproachDelayDevice(params, trajectory, points);
+      cost += arrival_cost;
+      term[kGoal] += arrival_cost;
+    }
+  }
   output.cost = cost;
   for(int i = 0; i < 8; ++i) {
     output.term[i] = term[i];
@@ -822,6 +1211,7 @@ __global__ void scoreCriticBatchKernel(
 __global__ void scoreSharedDiagnosticsKernel(
   const GpuParams params,
   const GpuPathPoint * path,
+  const GpuPathPointF * path_f,
   const GpuPointView points,
   const GpuPointView probes,
   const GpuControl * controls,
@@ -857,7 +1247,7 @@ __global__ void scoreSharedDiagnosticsKernel(
         break;
       case kPathAlign:
         scorePathAlign(
-          params, empty_trajectory, points, path, global_furthest,
+          params, empty_trajectory, points, path, path_f, global_furthest,
           true, diagnostics, &cost, term);
         break;
       case kPathFollow:
@@ -973,6 +1363,8 @@ struct MppiCudaCritics::Impl
   int sm_count = 1;
 
   DeviceBuffer<GpuPathPoint> device_path;
+  DeviceBuffer<GpuPathPointF> device_path_f;
+  DeviceBuffer<GpuPathSegmentF> device_segments_f;
   DeviceBuffer<GpuTrajectory> device_trajectories;
   DeviceBuffer<GpuPoint> device_points;
   DeviceBuffer<GpuPoint> device_probes;
@@ -985,6 +1377,8 @@ struct MppiCudaCritics::Impl
   DeviceBuffer<unsigned int> device_all_collide;
 
   std::vector<GpuPathPoint> host_path;
+  std::vector<GpuPathPointF> host_path_f;
+  std::vector<GpuPathSegmentF> host_segments_f;
   std::vector<GpuTrajectory> host_trajectories;
   std::vector<GpuPoint> host_points;
   std::vector<GpuPoint> host_probes;
@@ -1056,7 +1450,7 @@ bool MppiCudaCritics::score(
   MppiCriticResult & result,
   std::string & error)
 {
-  return scoreImpl(config, data, nullptr, result, error);
+  return scoreImpl(config, data, nullptr, nullptr, result, error);
 }
 
 bool MppiCudaCritics::scoreDevice(
@@ -1064,15 +1458,17 @@ bool MppiCudaCritics::scoreDevice(
   const MppiCriticData & data,
   const MppiCudaTrajectoryBatchView & device_batch,
   MppiCriticResult & result,
-  std::string & error)
+  std::string & error,
+  const MppiCudaDevicePostProcess * post_process)
 {
-  return scoreImpl(config, data, &device_batch, result, error);
+  return scoreImpl(config, data, &device_batch, post_process, result, error);
 }
 
 bool MppiCudaCritics::scoreImpl(
   const MppiCriticConfig & config,
   const MppiCriticData & data,
   const MppiCudaTrajectoryBatchView * device_batch,
+  const MppiCudaDevicePostProcess * post_process,
   MppiCriticResult & result,
   std::string & error)
 {
@@ -1087,7 +1483,11 @@ bool MppiCudaCritics::scoreImpl(
     error = "MPPI CUDA critics are unavailable: " + impl.reason;
     return false;
   }
-  if(data.trajectories.size() > std::numeric_limits<unsigned int>::max() ||
+  const bool use_device_metadata =
+    device_batch != nullptr && device_batch->host_readback_skipped;
+  const std::size_t candidate_count_host =
+    use_device_metadata ? device_batch->candidate_count : data.trajectories.size();
+  if(candidate_count_host > std::numeric_limits<unsigned int>::max() ||
     data.path.size() > std::numeric_limits<unsigned int>::max() ||
     config.critics.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
   {
@@ -1097,7 +1497,7 @@ bool MppiCudaCritics::scoreImpl(
 
   GpuParams params{};
   params.critic_count = static_cast<int>(config.critics.size());
-  params.trajectory_count = static_cast<unsigned int>(data.trajectories.size());
+  params.trajectory_count = static_cast<unsigned int>(candidate_count_host);
   params.path_count = static_cast<unsigned int>(data.path.size());
   params.robot_x = data.robot_x;
   params.robot_y = data.robot_y;
@@ -1179,38 +1579,123 @@ bool MppiCudaCritics::scoreImpl(
   params.prefer_forward_threshold_to_consider =
     config.prefer_forward.threshold_to_consider;
 
+  const bool post_process_enabled =
+    post_process != nullptr && post_process->enabled;
+  const bool use_fp32_path_search =
+    post_process != nullptr && post_process->use_fp32_path_search;
+  params.post_process_enabled = post_process_enabled ? 1 : 0;
+  params.use_fp32_path_search = use_fp32_path_search ? 1 : 0;
+
   impl.host_path.clear();
+  impl.host_path_f.clear();
+  impl.host_segments_f.clear();
   impl.host_trajectories.clear();
   impl.host_points.clear();
   impl.host_probes.clear();
   impl.host_controls.clear();
   impl.host_critic_ids.clear();
 
-  std::size_t total_points = 0;
-  std::size_t total_probes = 0;
-  std::size_t total_controls = 0;
-  for(const auto & trajectory : data.trajectories) {
-    total_points += trajectory.points.size();
-    total_probes += trajectory.probe_points.size();
-    total_controls += trajectory.controls.size();
-  }
-  if(total_points > std::numeric_limits<unsigned int>::max() ||
-    total_probes > std::numeric_limits<unsigned int>::max() ||
-    total_controls > std::numeric_limits<unsigned int>::max())
-  {
-    error = "MPPI CUDA critic input exceeds the supported 32-bit point offsets";
-    return false;
-  }
-  if(device_batch != nullptr &&
-    (device_batch->candidate_count != data.trajectories.size() ||
-    device_batch->point_count != total_points ||
-    device_batch->control_count != total_controls ||
-    (total_points != 0 && device_batch->points == nullptr) ||
-    (total_controls != 0 && device_batch->controls == nullptr) ||
-    (total_probes != 0 && device_batch->probes == nullptr)))
-  {
-    error = "MPPI CUDA critic rollout batch does not match the host metadata";
-    return false;
+  if(use_device_metadata) {
+    if(device_batch->point_count > std::numeric_limits<unsigned int>::max() ||
+      device_batch->probe_capacity > std::numeric_limits<unsigned int>::max() ||
+      device_batch->control_count > std::numeric_limits<unsigned int>::max())
+    {
+      error = "MPPI CUDA critic input exceeds the supported 32-bit point offsets";
+      return false;
+    }
+    if(candidate_count_host > 0u &&
+      (device_batch->point_offsets == nullptr ||
+      device_batch->point_counts == nullptr ||
+      device_batch->control_offsets == nullptr ||
+      (device_batch->point_count != 0u && device_batch->points == nullptr) ||
+      (device_batch->control_count != 0u && device_batch->controls == nullptr) ||
+      (device_batch->probe_capacity != 0u &&
+      (device_batch->probes == nullptr ||
+      device_batch->probe_offsets == nullptr ||
+      device_batch->probe_counts == nullptr))))
+    {
+      error = "MPPI CUDA critic zero-readback batch metadata is incomplete";
+      return false;
+    }
+  } else {
+    std::size_t total_points = 0;
+    std::size_t total_probes = 0;
+    std::size_t total_controls = 0;
+    for(const auto & trajectory : data.trajectories) {
+      total_points += trajectory.points.size();
+      total_probes += trajectory.probe_points.size();
+      total_controls += trajectory.controls.size();
+    }
+    if(total_points > std::numeric_limits<unsigned int>::max() ||
+      total_probes > std::numeric_limits<unsigned int>::max() ||
+      total_controls > std::numeric_limits<unsigned int>::max())
+    {
+      error = "MPPI CUDA critic input exceeds the supported 32-bit point offsets";
+      return false;
+    }
+    if(device_batch != nullptr &&
+      (device_batch->candidate_count != data.trajectories.size() ||
+      device_batch->point_count != total_points ||
+      device_batch->control_count != total_controls ||
+      (total_points != 0 && device_batch->points == nullptr) ||
+      (total_controls != 0 && device_batch->controls == nullptr) ||
+      (total_probes != 0 && device_batch->probes == nullptr)))
+    {
+      error = "MPPI CUDA critic rollout batch does not match the host metadata";
+      return false;
+    }
+
+    impl.host_trajectories.reserve(data.trajectories.size());
+    if(device_batch == nullptr) {
+      impl.host_points.reserve(total_points);
+      impl.host_probes.reserve(total_probes);
+      impl.host_controls.reserve(total_controls);
+    }
+    std::size_t point_offset = 0;
+    std::size_t control_offset = 0;
+    std::size_t probe_offset = 0;
+    for(const auto & trajectory : data.trajectories) {
+      GpuTrajectory packed{};
+      packed.point_offset = point_offset;
+      packed.point_count = static_cast<unsigned int>(trajectory.points.size());
+      packed.probe_offset = probe_offset;
+      packed.probe_count = static_cast<unsigned int>(trajectory.probe_points.size());
+      packed.control_offset = control_offset;
+      packed.control_count = static_cast<unsigned int>(trajectory.controls.size());
+      point_offset += packed.point_count;
+      control_offset += packed.control_count;
+      if(device_batch != nullptr) {
+        const std::size_t slice_size = packed.control_count == 0 ? 0 : device_batch->probe_stride;
+        if(packed.point_count != packed.control_count || packed.probe_count > slice_size ||
+          slice_size > device_batch->probe_capacity - probe_offset)
+        {
+          error = "MPPI CUDA critic rollout contains an invalid candidate slice";
+          return false;
+        }
+        probe_offset += slice_size;
+      } else {
+        for(const auto & point : trajectory.points) {
+          impl.host_points.push_back(GpuPoint{
+            point.x, point.y, point.yaw, point.obstacle_clearance,
+            point.in_collision ? 1u : 0u,
+            point.collision_evaluated ? 1u : 0u});
+        }
+        for(const auto & point : trajectory.probe_points) {
+          impl.host_probes.push_back(GpuPoint{
+            point.x, point.y, point.yaw, point.obstacle_clearance,
+            point.in_collision ? 1u : 0u,
+            point.collision_evaluated ? 1u : 0u});
+        }
+        impl.host_controls.insert(
+          impl.host_controls.end(), trajectory.controls.begin(), trajectory.controls.end());
+        probe_offset += packed.probe_count;
+      }
+      impl.host_trajectories.push_back(packed);
+    }
+    if(device_batch != nullptr && probe_offset != device_batch->probe_capacity) {
+      error = "MPPI CUDA critic rollout probe slices do not cover the batch";
+      return false;
+    }
   }
 
   impl.host_path.reserve(data.path.size());
@@ -1218,54 +1703,78 @@ bool MppiCudaCritics::scoreImpl(
     impl.host_path.push_back(GpuPathPoint{
       point.x, point.y, point.yaw, point.obstacle_free ? 1u : 0u});
   }
-  impl.host_trajectories.reserve(data.trajectories.size());
-  if(device_batch == nullptr) {
-    impl.host_points.reserve(total_points);
-    impl.host_probes.reserve(total_probes);
-    impl.host_controls.reserve(total_controls);
-  }
-  std::size_t point_offset = 0;
-  std::size_t control_offset = 0;
-  std::size_t probe_offset = 0;
-  for(const auto & trajectory : data.trajectories) {
-    GpuTrajectory packed{};
-    packed.point_offset = point_offset;
-    packed.point_count = static_cast<unsigned int>(trajectory.points.size());
-    packed.probe_offset = probe_offset;
-    packed.probe_count = static_cast<unsigned int>(trajectory.probe_points.size());
-    packed.control_offset = control_offset;
-    packed.control_count = static_cast<unsigned int>(trajectory.controls.size());
-    point_offset += packed.point_count;
-    control_offset += packed.control_count;
-    if(device_batch != nullptr) {
-      const std::size_t slice_size = packed.control_count == 0 ? 0 : device_batch->probe_stride;
-      if(packed.point_count != packed.control_count || packed.probe_count > slice_size ||
-        slice_size > device_batch->probe_capacity - probe_offset)
-      {
-        error = "MPPI CUDA critic rollout contains an invalid candidate slice";
-        return false;
-      }
-      probe_offset += slice_size;
-    } else {
-      for(const auto & point : trajectory.points) {
-        impl.host_points.push_back(GpuPoint{
-          point.x, point.y, point.yaw, point.obstacle_clearance,
-          point.in_collision ? 1u : 0u});
-      }
-      for(const auto & point : trajectory.probe_points) {
-        impl.host_probes.push_back(GpuPoint{
-          point.x, point.y, point.yaw, point.obstacle_clearance,
-          point.in_collision ? 1u : 0u});
-      }
-      impl.host_controls.insert(
-        impl.host_controls.end(), trajectory.controls.begin(), trajectory.controls.end());
-      probe_offset += packed.probe_count;
+  if(use_fp32_path_search) {
+    impl.host_path_f.reserve(data.path.size());
+    for(const auto & point : data.path) {
+      impl.host_path_f.push_back(GpuPathPointF{
+        static_cast<float>(point.x),
+        static_cast<float>(point.y),
+        static_cast<float>(point.yaw),
+        point.obstacle_free ? 1u : 0u});
     }
-    impl.host_trajectories.push_back(packed);
   }
-  if(device_batch != nullptr && probe_offset != device_batch->probe_capacity) {
-    error = "MPPI CUDA critic rollout probe slices do not cover the batch";
-    return false;
+  if(post_process_enabled) {
+    bool all_finite = data.path.size() >= 2;
+    if(all_finite) {
+      for(const auto & pt : data.path) {
+        if(!std::isfinite(pt.x) || !std::isfinite(pt.y)) {
+          all_finite = false;
+          break;
+        }
+      }
+    }
+    if(all_finite) {
+      impl.host_segments_f.reserve(data.path.size() - 1);
+      for(std::size_t i = 1; i < data.path.size(); ++i) {
+        const double dx = data.path[i].x - data.path[i - 1].x;
+        const double dy = data.path[i].y - data.path[i - 1].y;
+        const double length = std::hypot(dx, dy);
+        if(!std::isfinite(length)) {
+          impl.host_segments_f.clear();
+          break;
+        }
+        if(length == 0.0) {
+          continue;
+        }
+        const double inv_len = 1.0 / length;
+        impl.host_segments_f.push_back(GpuPathSegmentF{
+          static_cast<float>(data.path[i - 1].x),
+          static_cast<float>(data.path[i - 1].y),
+          static_cast<float>(dx),
+          static_cast<float>(dy),
+          static_cast<float>(inv_len * inv_len),
+          static_cast<float>(inv_len)});
+      }
+    }
+    params.segment_count = static_cast<unsigned int>(impl.host_segments_f.size());
+    const auto start = MppiBypassSideClassifier(data.path).projectPoint(
+      data.robot_x, data.robot_y);
+    params.start_offset_valid = start.valid ? 1 : 0;
+    params.start_signed_offset = start.valid ?
+      static_cast<float>(start.signed_offset) : 0.0f;
+
+    params.bypass_target_valid = post_process->bypass_target_valid ? 1 : 0;
+    params.bypass_exit_observed = post_process->bypass_exit_observed ? 1 : 0;
+    params.bypass_entry_x = post_process->bypass_entry_x;
+    params.bypass_entry_y = post_process->bypass_entry_y;
+    params.bypass_entry_dir_x = post_process->bypass_entry_dir_x;
+    params.bypass_entry_dir_y = post_process->bypass_entry_dir_y;
+    params.bypass_exit_x = post_process->bypass_exit_x;
+    params.bypass_exit_y = post_process->bypass_exit_y;
+    params.bypass_exit_dir_x = post_process->bypass_exit_dir_x;
+    params.bypass_exit_dir_y = post_process->bypass_exit_dir_y;
+    params.bypass_body_radius = post_process->bypass_body_radius;
+    params.bypass_command_index = static_cast<unsigned long long>(
+      post_process->bypass_command_index);
+
+    params.goal_approach_active = post_process->goal_approach_active ? 1 : 0;
+    params.goal_approach_weight = post_process->goal_approach_weight;
+    params.goal_offset_map_x = post_process->goal_offset_map_x;
+    params.goal_offset_map_y = post_process->goal_offset_map_y;
+    params.goal_tolerance = post_process->goal_tolerance;
+    for(int i = 0; i < 4; ++i) {
+      params.planner_xy_from_plane[i] = post_process->planner_xy_from_plane[i];
+    }
   }
   impl.host_critic_ids.reserve(config.critics.size());
   for(const auto & name : config.critics) {
@@ -1274,8 +1783,15 @@ bool MppiCudaCritics::scoreImpl(
 
   if(!uploadToDevice(
       impl.device_path, impl.host_path, "path points", error) ||
+    (use_fp32_path_search &&
     !uploadToDevice(
-      impl.device_trajectories, impl.host_trajectories, "trajectories", error) ||
+      impl.device_path_f, impl.host_path_f, "fp32 path points", error)) ||
+    (post_process_enabled &&
+    !uploadToDevice(
+      impl.device_segments_f, impl.host_segments_f, "fp32 path segments", error)) ||
+    (!use_device_metadata &&
+    !uploadToDevice(
+      impl.device_trajectories, impl.host_trajectories, "trajectories", error)) ||
     (device_batch == nullptr &&
     (!uploadToDevice(impl.device_points, impl.host_points, "trajectory points", error) ||
     !uploadToDevice(impl.device_probes, impl.host_probes, "probe points", error) ||
@@ -1286,10 +1802,26 @@ bool MppiCudaCritics::scoreImpl(
     !impl.device_furthest.reserve(1, "furthest index", error) ||
     !impl.device_all_collide.reserve(1, "collision flag", error) ||
     !impl.device_diagnostics.reserve(1, "diagnostics", error) ||
-    !impl.device_outputs.reserve(data.trajectories.size(), "outputs", error))
+    !impl.device_outputs.reserve(candidate_count_host, "outputs", error))
   {
     return false;
   }
+
+  const GpuTrajectoryView trajectory_view = use_device_metadata ?
+    GpuTrajectoryView{
+      nullptr,
+      device_batch->point_offsets,
+      device_batch->point_counts,
+      device_batch->probe_offsets,
+      device_batch->probe_counts,
+      device_batch->control_offsets} :
+    GpuTrajectoryView{
+      impl.device_trajectories.get(),
+      nullptr, nullptr, nullptr, nullptr, nullptr};
+  const GpuPathPointF * path_f_ptr =
+    (use_fp32_path_search && !impl.host_path_f.empty()) ? impl.device_path_f.get() : nullptr;
+  const GpuPathSegmentF * segments_f_ptr =
+    (post_process_enabled && !impl.host_segments_f.empty()) ? impl.device_segments_f.get() : nullptr;
 
   const GpuPointView points = device_batch == nullptr ?
     GpuPointView{impl.device_points.get(), nullptr} : GpuPointView{nullptr, device_batch->points};
@@ -1333,7 +1865,8 @@ bool MppiCudaCritics::scoreImpl(
     prepareCriticBatchKernel<<<block_count, block_size>>>(
       params,
       impl.device_path.get(),
-      impl.device_trajectories.get(),
+      path_f_ptr,
+      trajectory_view,
       points,
       probes,
       impl.device_furthest.get(),
@@ -1347,7 +1880,9 @@ bool MppiCudaCritics::scoreImpl(
     scoreCriticBatchKernel<<<block_count, block_size>>>(
       params,
       impl.device_path.get(),
-      impl.device_trajectories.get(),
+      path_f_ptr,
+      segments_f_ptr,
+      trajectory_view,
       points,
       probes,
       controls,
@@ -1368,6 +1903,7 @@ bool MppiCudaCritics::scoreImpl(
     scoreSharedDiagnosticsKernel<<<1, 1>>>(
       params,
       impl.device_path.get(),
+      path_f_ptr,
       points,
       probes,
       controls,
@@ -1388,7 +1924,7 @@ bool MppiCudaCritics::scoreImpl(
     return false;
   }
 
-  impl.host_outputs.resize(data.trajectories.size());
+  impl.host_outputs.resize(candidate_count_host);
   impl.host_diagnostics.resize(1);
   if(!impl.host_outputs.empty()) {
     status = cudaMemcpy(
@@ -1410,11 +1946,18 @@ bool MppiCudaCritics::scoreImpl(
   }
 
   result.scores.assign(
-    data.trajectories.size(), MppiCandidateScore{true, 0.0});
-  result.term_costs.assign(data.trajectories.size(), MppiCriticTermCosts{});
+    candidate_count_host, MppiCandidateScore{true, 0.0});
+  result.term_costs.assign(candidate_count_host, MppiCriticTermCosts{});
   for(std::size_t i = 0; i < impl.host_outputs.size(); ++i) {
     const GpuOutput & output = impl.host_outputs[i];
     result.scores[i].cost = output.cost;
+    if(post_process_enabled) {
+      result.scores[i].bypass_side = static_cast<MppiBypassSide>(output.bypass_side);
+      result.scores[i].collision_free = output.collision_free != 0;
+      result.scores[i].bypass_progress =
+        static_cast<MppiBypassProgress>(output.bypass_progress);
+      result.scores[i].signed_lateral_progress = output.signed_lateral_progress;
+    }
     result.term_costs[i].constraint = output.term[kConstraint];
     result.term_costs[i].obstacles = output.term[kObstacles];
     result.term_costs[i].goal = output.term[kGoal];

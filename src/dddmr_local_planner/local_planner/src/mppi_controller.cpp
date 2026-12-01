@@ -158,7 +158,9 @@ void MppiController::setConfig(const MppiConfig & config)
   reverse_motion_active_ = false;
   reverse_distance_used_ = 0.0;
   reverse_forward_travel_ = 0.0;
+  reverse_bypass_forward_travel_ = 0.0;
   reverse_forward_exit_cycles_ = 0;
+  reverse_early_handoff_streak_ = 0;
   regenerateNoise();
 }
 
@@ -191,6 +193,23 @@ MppiAvoidanceState MppiController::avoidanceState() const
     latched_side_infeasible_cycles_,
     avoidance_stage_,
     latched_side_quality_advantage_cycles_};
+}
+
+bool MppiController::useValidatedBypassFallback(MppiResult & result)
+{
+  if(result.bypass_fallback_sequence.size() != config_.time_steps ||
+    result.bypass_fallback_sequence.empty())
+  {
+    return false;
+  }
+  result.optimal_sequence = std::move(result.bypass_fallback_sequence);
+  control_sequence_ = result.optimal_sequence;
+  const std::size_t command_index =
+    config_.shift_control_sequence && control_sequence_.size() > 1 ? 1 : 0;
+  result.command = control_sequence_[command_index];
+  control_history_.back() = result.command;
+  shiftControlSequence();
+  return true;
 }
 
 bool MppiController::reverseRecoveryActive() const
@@ -233,6 +252,9 @@ void MppiController::noteMeasuredForwardTravel(const double distance)
     return;
   }
   reverse_forward_travel_ += distance;
+  if(!reverse_motion_active_){
+    reverse_bypass_forward_travel_ += distance;
+  }
 
 }
 
@@ -243,7 +265,9 @@ void MppiController::resetReverseRecoveryEpisode()
   reverse_control_sequence_.assign(config_.time_steps, MppiControl{0.0, 0.0});
   reverse_distance_used_ = 0.0;
   reverse_forward_travel_ = 0.0;
+  reverse_bypass_forward_travel_ = 0.0;
   reverse_forward_exit_cycles_ = 0;
+  reverse_early_handoff_streak_ = 0;
 }
 
 void MppiController::resetControlSequence(const MppiControl & command)
@@ -344,10 +368,103 @@ MppiResult MppiController::optimizeBatch(
     reverse_motion_active_ = recovery.reverse_motion_active;
     recovery.reverse_distance_used = reverse_distance_used_;
     recovery.reverse_distance_remaining = reverseDistanceRemaining();
+    if(recovery.reverse_motion_active){
+      reverse_bypass_forward_travel_ = 0.0;
+      reverse_early_handoff_streak_ = 0;
+    }
+    const bool can_probe_early_handoff =
+      config_.reverse_early_handoff_enabled &&
+      recovery.reverse_recovery_active &&
+      !recovery.reverse_motion_active &&
+      recovery.has_valid_control &&
+      static_cast<bool>(score_function) &&
+      reverse_bypass_forward_travel_ >=
+        std::max(0.0, config_.reverse_early_handoff_min_forward_travel);
+    if(can_probe_early_handoff){
+      const auto saved_control_sequence = control_sequence_;
+      const auto saved_control_history = control_history_;
+      const MppiBypassSide saved_latched_side = latched_bypass_side_;
+      const std::size_t saved_infeasible_cycles = latched_side_infeasible_cycles_;
+      const std::size_t saved_quality_cycles = latched_side_quality_advantage_cycles_;
+      const MppiAvoidanceStage saved_avoidance_stage = avoidance_stage_;
+      const bool saved_reverse_recovery = reverse_recovery_active_;
+      const bool saved_reverse_motion = reverse_motion_active_;
+
+      if(reverse_early_handoff_streak_ == 0 &&
+        recovery.optimal_sequence.size() == config_.time_steps)
+      {
+        control_sequence_ = recovery.optimal_sequence;
+        control_history_.fill(measured_speed);
+      }
+      reverse_recovery_active_ = false;
+      reverse_motion_active_ = false;
+
+      auto probe = optimizeBatchImpl(
+        measured_speed,
+        score_function,
+        mode_selection_function,
+        runtime_speed_limit,
+        /*allow_reverse_fallback=*/false);
+
+      const bool handoff_feasible =
+        probe.has_valid_control &&
+        probe.backend_error.empty() &&
+        !probe.reverse_recovery_active &&
+        probe.command.vx >= 0.15 &&
+        (probe.feasible_left_candidates +
+         probe.feasible_right_candidates +
+         probe.feasible_neutral_candidates) > 0;
+      if(handoff_feasible){
+        ++reverse_early_handoff_streak_;
+        if(reverse_early_handoff_streak_ >=
+          std::max<std::size_t>(1, config_.reverse_early_handoff_cycles))
+        {
+          reverse_recovery_active_ = false;
+          reverse_motion_active_ = false;
+          reverse_early_handoff_streak_ = 0;
+          reverse_bypass_forward_travel_ = 0.0;
+          probe.reverse_recovery_active = false;
+          probe.reverse_motion_active = false;
+          probe.reverse_distance_used = reverse_distance_used_;
+          probe.reverse_distance_remaining = reverseDistanceRemaining();
+          return probe;
+        }
+        reverse_recovery_active_ = saved_reverse_recovery;
+        reverse_motion_active_ = saved_reverse_motion;
+        control_history_ = saved_control_history;
+        return recovery;
+      }
+
+      control_sequence_ = saved_control_sequence;
+      control_history_ = saved_control_history;
+      latched_bypass_side_ = saved_latched_side;
+      latched_side_infeasible_cycles_ = saved_infeasible_cycles;
+      latched_side_quality_advantage_cycles_ = saved_quality_cycles;
+      avoidance_stage_ = saved_avoidance_stage;
+      reverse_recovery_active_ = saved_reverse_recovery;
+      reverse_motion_active_ = saved_reverse_motion;
+      reverse_early_handoff_streak_ = 0;
+      return recovery;
+    }
     if(recovery.reverse_recovery_active || recovery.has_valid_control){
       return recovery;
     }
   }
+  return optimizeBatchImpl(
+    measured_speed,
+    score_function,
+    mode_selection_function,
+    runtime_speed_limit,
+    /*allow_reverse_fallback=*/true);
+}
+
+MppiResult MppiController::optimizeBatchImpl(
+  const MppiControl & measured_speed,
+  const BatchScoreFunction & score_function,
+  const ModeSelectionFunction & mode_selection_function,
+  const double runtime_speed_limit,
+  const bool allow_reverse_fallback)
+{
   MppiResult result;
   result.avoidance_stage = avoidance_stage_;
   if(!score_function){
@@ -430,6 +547,7 @@ MppiResult MppiController::optimizeBatch(
     std::vector<bool> collision_free;
     std::vector<bool> valid_structured;
     std::vector<double> lateral_progress;
+    std::vector<MppiBypassProgress> bypass_progress;
     result.rejected_samples = 0;
     result.best_cost = std::numeric_limits<double>::infinity();
     result.best_sample_index = 0;
@@ -621,7 +739,7 @@ MppiResult MppiController::optimizeBatch(
       }
       else{
         reverse_attempted_this_cycle = true;
-        if(canAttemptReverseRecovery() &&
+        if(allow_reverse_fallback && canAttemptReverseRecovery() &&
           tryReverseFallback(measured_speed, score_function, reverse_ceiling, result))
         {
           reverse_selected = true;
@@ -752,6 +870,7 @@ MppiResult MppiController::optimizeBatch(
       collision_free.push_back(score.collision_free);
       valid_structured.push_back(sampled_sequence.structured);
       lateral_progress.push_back(score.signed_lateral_progress);
+      bypass_progress.push_back(score.bypass_progress);
     }
 
     const MppiBypassSide side_before_update = provisional_bypass_side;
@@ -767,6 +886,7 @@ MppiResult MppiController::optimizeBatch(
       collision_free,
       valid_structured,
       lateral_progress,
+      bypass_progress,
       select_directional_mode,
       directional_context,
       provisional_bypass_side,
@@ -800,6 +920,10 @@ MppiResult MppiController::optimizeBatch(
     result.phase_compatible_candidates = statistics.phase_compatible_candidates;
     result.bypass_guard_applied = statistics.bypass_guard_applied;
     result.bypass_guard_removed = statistics.bypass_guard_removed;
+    result.bypass_fallback_sequence.clear();
+    if(statistics.bypass_fallback_index < valid_sequences.size()){
+      result.bypass_fallback_sequence = valid_sequences[statistics.bypass_fallback_index];
+    }
     if(!update_backend_error.empty()){
       result.backend_error = update_backend_error;
       result.has_valid_control = false;
@@ -817,8 +941,21 @@ MppiResult MppiController::optimizeBatch(
     result.side_quality_advantage_cycles = provisional_quality_advantage_cycles;
     result.avoidance_stage = provisional_avoidance_stage;
     if(!statistics.valid){
-      if(!reverse_attempted_this_cycle && !forward_batch_usable &&
-        config_.reverse_recovery_enabled)
+      bool has_progress_usable_forward = forward_batch_usable;
+      if(select_directional_mode && directional_context.require_bypass_progress){
+        has_progress_usable_forward = false;
+        for(std::size_t sample = 0; sample < valid_sequences.size(); ++sample){
+          if(collision_free[sample] &&
+            bypass_progress[sample] != MppiBypassProgress::None &&
+            valid_sides[sample] != MppiBypassSide::Neutral)
+          {
+            has_progress_usable_forward = true;
+            break;
+          }
+        }
+      }
+      if(allow_reverse_fallback && !reverse_attempted_this_cycle &&
+        !has_progress_usable_forward && config_.reverse_recovery_enabled)
       {
         reverse_attempted_this_cycle = true;
         if(canAttemptReverseRecovery()){
@@ -864,6 +1001,7 @@ MppiResult MppiController::optimizeBatch(
   if(reverse_selected){
     // Keep the forward bypass latch/stage and the forward control sequence.
     // Reverse is a temporary motion state, not a replacement avoidance plan.
+    result.bypass_fallback_sequence.clear();
     result.selected_bypass_side = latched_bypass_side_;
     result.side_infeasible_cycles = latched_side_infeasible_cycles_;
     result.side_quality_advantage_cycles = latched_side_quality_advantage_cycles_;
@@ -923,6 +1061,15 @@ void MppiController::normalizeConfig()
   config_.max_steer = std::max(1e-6, std::fabs(config_.max_steer));
   config_.vx_max = std::max(config_.vx_min, config_.vx_max);
   config_.reverse_max_speed = std::max(0.0, config_.reverse_max_speed);
+  config_.reverse_bypass_max_speed = std::max(0.0, config_.reverse_bypass_max_speed);
+  config_.reverse_early_handoff_min_forward_travel = std::max(
+    0.0, config_.reverse_early_handoff_min_forward_travel);
+  config_.reverse_early_handoff_cycles = std::max<std::size_t>(
+    1, config_.reverse_early_handoff_cycles);
+  config_.reverse_revalidate_near_distance = std::max(
+    0.0, config_.reverse_revalidate_near_distance);
+  config_.reverse_far_invalid_cycles = std::max<std::size_t>(
+    1, config_.reverse_far_invalid_cycles);
   config_.reverse_episode_distance = std::max(
     0.0, config_.reverse_episode_distance);
   config_.reverse_structured_candidate_count = std::min(
@@ -1047,14 +1194,11 @@ MppiControl MppiController::constrainControl(
     constrained.vx, std::min(bounded_low, bounded_high),
     std::max(bounded_low, bounded_high));
 
-  const double requested_wz = clamp(
-    requested.wz,
-    previous.wz - config_.az_max * dt,
-    previous.wz + config_.az_max * dt);
   // ackermannWzLimit() already uses |vx|, so it enforces the correct
   // curvature relation for reverse motion and collapses to zero at rest.
   const double wz_limit = ackermannWzLimit(constrained.vx);
-  constrained.wz = clamp(requested_wz, -wz_limit, wz_limit);
+  constrained.wz = mppi_math::constrainYawRate(
+    requested.wz, previous.wz, config_.az_max * dt, wz_limit);
   return constrained;
 }
 
@@ -1316,32 +1460,29 @@ MppiController::SampledSequence MppiController::buildNoisedSequence(
   }
   for(std::size_t step = first_noised_step; step < config_.time_steps; ++step){
     const auto noise = debugNoiseAt(sample_index, step);
-    MppiControl requested;
-    requested.vx = control_sequence_[step].vx + noise.vx;
+    const auto & nominal = control_sequence_[step];
+    const double requested_vx = nominal.vx + noise.vx;
     const double dt = step == 0 ? config_.controller_period : config_.model_dt;
     const MppiControl vx_only = constrainControl(
       previous,
-      MppiControl{requested.vx, previous.wz},
+      MppiControl{requested_vx, previous.wz},
       dt);
+    const double yaw_limit = ackermannWzLimit(vx_only.vx);
     const double angular_noise_scale = use_debug_noise_for_test_ ? 1.0 :
-      (config_.wz_std > 1e-9 ?
-      std::min(1.0, ackermannWzLimit(vx_only.vx) / config_.wz_std) : 0.0);
-    requested.wz = control_sequence_[step].wz + noise.wz * angular_noise_scale;
+      (config_.wz_std > 1e-9 ? std::min(1.0, yaw_limit / config_.wz_std) : 0.0);
+    const double requested_wz = nominal.wz + noise.wz * angular_noise_scale;
+    const double max_yaw_change = config_.az_max * dt;
+    const double actual_wz = mppi_math::constrainYawRate(
+      requested_wz, previous.wz, max_yaw_change, yaw_limit);
+    const double baseline_wz = mppi_math::constrainYawRate(
+      nominal.wz, previous.wz, max_yaw_change, yaw_limit);
     if(config_.vx_std > 1e-9){
       sampled_sequence.control_energy +=
-        config_.gamma / (config_.vx_std * config_.vx_std) *
-        control_sequence_[step].vx * noise.vx;
+        config_.gamma / (config_.vx_std * config_.vx_std) * nominal.vx * noise.vx;
     }
-    if(config_.wz_std > 1e-9 && angular_noise_scale > 1e-9){
-      // Conditioned on the vx-constrained sample, angular noise has standard
-      // deviation wz_std * angular_noise_scale.
-      const double effective_wz_std = config_.wz_std * angular_noise_scale;
-      const double effective_wz_noise = noise.wz * angular_noise_scale;
-      sampled_sequence.control_energy +=
-        config_.gamma / (effective_wz_std * effective_wz_std) *
-        control_sequence_[step].wz * effective_wz_noise;
-    }
-    sequence[step] = constrainControl(previous, requested, dt);
+    sampled_sequence.control_energy += mppi_math::angularNoiseEnergy(
+      config_.gamma, config_.wz_std, nominal.wz, actual_wz, baseline_wz);
+    sequence[step] = MppiControl{vx_only.vx, actual_wz};
     previous = sequence[step];
   }
   return sampled_sequence;
@@ -1530,19 +1671,16 @@ MppiController::SampledSequence MppiController::buildReverseSequence(
         config_.gamma / (config_.vx_std * config_.vx_std) *
         (-ceiling) * noise.vx;
     }
-    if(config_.wz_std > 1e-9 && angular_noise_scale > 1e-9){
-      const double effective_wz_std = config_.wz_std * angular_noise_scale;
-      const double effective_wz_noise = noise.wz * angular_noise_scale;
-      sampled_sequence.control_energy +=
-        config_.gamma / (effective_wz_std * effective_wz_std) *
-        previous.wz * effective_wz_noise;
-    }
     sequence[step] = constrainControl(
       previous,
       MppiControl{requested_vx, requested_wz},
       dt,
       -ceiling,
       high);
+    const double baseline_wz = mppi_math::constrainYawRate(
+      previous.wz, previous.wz, config_.az_max * dt, ackermannWzLimit(sequence[step].vx));
+    sampled_sequence.control_energy += mppi_math::angularNoiseEnergy(
+      config_.gamma, config_.wz_std, previous.wz, sequence[step].wz, baseline_wz);
     previous = sequence[step];
   }
   return sampled_sequence;
@@ -1555,6 +1693,7 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
   const std::vector<bool> & collision_free,
   const std::vector<bool> & valid_structured,
   const std::vector<double> & lateral_progress,
+  const std::vector<MppiBypassProgress> & bypass_progress,
   const bool select_directional_mode,
   const MppiDirectionalContext & directional_context,
   MppiBypassSide & bypass_side,
@@ -1577,7 +1716,8 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
     valid_sequences.size() != valid_sides.size() ||
     valid_sequences.size() != collision_free.size() ||
     valid_sequences.size() != valid_structured.size() ||
-    valid_sequences.size() != lateral_progress.size())
+    valid_sequences.size() != lateral_progress.size() ||
+    valid_sequences.size() != bypass_progress.size())
   {
     if(select_directional_mode && bypass_side != MppiBypassSide::Neutral){
       side_quality_advantage_cycles = 0;
@@ -1627,9 +1767,13 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
   std::vector<double> selection_costs = valid_costs;
   if(select_directional_mode){
     const MppiBypassSide side_before_selection = bypass_side;
+    const auto usable = [&](const std::size_t sample) {
+        return collision_free[sample] && (!directional_context.require_bypass_progress ||
+          bypass_progress[sample] != MppiBypassProgress::None);
+      };
     const auto has_feasible_side = [&](const MppiBypassSide side) {
         for(std::size_t sample = 0; sample < valid_sides.size(); ++sample){
-          if(collision_free[sample] && valid_sides[sample] == side){
+          if(usable(sample) && valid_sides[sample] == side){
             return true;
           }
         }
@@ -1639,7 +1783,7 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
     double best_left_cost = std::numeric_limits<double>::infinity();
     double best_right_cost = std::numeric_limits<double>::infinity();
     for(std::size_t sample = 0; sample < valid_sequences.size(); ++sample){
-      if(!collision_free[sample]){
+      if(!usable(sample)){
         continue;
       }
       if(valid_sides[sample] == MppiBypassSide::Left){
@@ -1669,19 +1813,14 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
 
     if(bypass_side == MppiBypassSide::Neutral){
       const MppiBypassSide preferred_side = directional_context.preferred_side;
-      if(preferred_side != MppiBypassSide::Neutral){
-        // The blocking-obstacle geometry already fixed which side of the route
-        // is legal. Never let a marginal cost difference choose the obstacle's
-        // own side. When the required side has no collision-free candidate,
-        // stay neutral and let the normal stop/reverse recovery handle it
-        // instead of gambling on the other side.
-        if(has_feasible_side(preferred_side)){
-          bypass_side = preferred_side;
-        }
-        else{
-          side_quality_advantage_cycles = 0;
-          return statistics;
-        }
+      if(preferred_side != MppiBypassSide::Neutral && has_feasible_side(preferred_side)){
+        bypass_side = preferred_side;
+      }
+      else if(preferred_side != MppiBypassSide::Neutral &&
+        !directional_context.require_bypass_progress)
+      {
+        side_quality_advantage_cycles = 0;
+        return statistics;
       }
       // Initial selection compares one best safe sample per physical side, so
       // duplicating samples cannot vote a side in. When geometry has no
@@ -1732,6 +1871,21 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
 
     if(current_side_safe){
       side_infeasible_cycles = 0;
+      bool current_side_has_passed = false;
+      bool opposite_side_has_passed = false;
+      if(directional_context.require_bypass_progress){
+        for(std::size_t sample = 0; sample < valid_sequences.size(); ++sample){
+          if(!usable(sample) || bypass_progress[sample] != MppiBypassProgress::Passed){
+            continue;
+          }
+          if(valid_sides[sample] == bypass_side){
+            current_side_has_passed = true;
+          }
+          else if(valid_sides[sample] == opposite_side){
+            opposite_side_has_passed = true;
+          }
+        }
+      }
       // The geometry already requires this side; a cheaper opposite arc is not
       // a reason to pass the obstacle on its own side.
       const bool geometry_prefers_current_side =
@@ -1750,7 +1904,13 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
         directional_context.preferred_side != MppiBypassSide::Neutral &&
         directional_context.preferred_side == opposite_side &&
         opposite_side_safe;
-      if(allow_side_transition){
+      if(directional_context.require_bypass_progress &&
+        current_side_has_passed && !opposite_side_has_passed)
+      {
+        side_quality_advantage_cycles = 0;
+        geometry_switch_confirm_cycles_ = 0;
+      }
+      else if(allow_side_transition){
         if(geometry_prefers_current_side){
           // The geometry now confirms the committed side: a pending transition
           // is contradicted and its evidence is discarded.
@@ -1778,8 +1938,12 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
           else{
             const double material_advantage =
               config_.temperature * std::log(4.0);
+            const bool opposite_progress_advantage =
+              directional_context.require_bypass_progress &&
+              opposite_side_has_passed && !current_side_has_passed;
             if(opposite_side_safe &&
-              current_effective_cost - opposite_effective_cost > material_advantage)
+              (opposite_progress_advantage ||
+              current_effective_cost - opposite_effective_cost > material_advantage))
             {
               side_quality_advantage_cycles = std::min(
                 side_quality_advantage_cycles + 1,
@@ -1832,7 +1996,7 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
       std::max(0.0, config_.departure_lateral_offset -
         outward_direction * directional_context.signed_path_offset) : 0.0;
     for(std::size_t sample = 0; sample < valid_sequences.size(); ++sample){
-      const bool physical_side_selected = collision_free[sample] &&
+      const bool physical_side_selected = usable(sample) &&
         valid_sides[sample] == bypass_side;
       selected[sample] = physical_side_selected;
       if(!physical_side_selected || !std::isfinite(lateral_progress[sample])){
@@ -1882,6 +2046,19 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
         if(!(std::isfinite(progress) && progress >= -kBypassClosingTolerance)){
           selected[sample] = false;
           ++statistics.bypass_guard_removed;
+        }
+      }
+    }
+    if(directional_context.require_bypass_progress){
+      MppiBypassProgress best_progress = MppiBypassProgress::None;
+      double best_cost = std::numeric_limits<double>::infinity();
+      for(std::size_t sample = 0; sample < selected.size(); ++sample){
+        if(selected[sample] && (bypass_progress[sample] > best_progress ||
+          (bypass_progress[sample] == best_progress && selection_costs[sample] < best_cost)))
+        {
+          best_progress = bypass_progress[sample];
+          best_cost = selection_costs[sample];
+          statistics.bypass_fallback_index = sample;
         }
       }
     }

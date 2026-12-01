@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <set>
 #include <string>
 #include <thread>
@@ -51,6 +52,7 @@
 #include "grid_global_planner/terrain_visualization.h"
 #include "grid_global_planner/wheel_support.h"
 #include "dddmr_sys_core/action/get_plan.hpp"
+#include "dddmr_sys_core/planner_diagnostics.h"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav_msgs/msg/path.hpp"
@@ -217,6 +219,7 @@ private:
     bool publish_terrain_cost_debug{true};
     bool publish_coarse_debug{true};
     bool publish_corridor_debug{true};
+    bool publish_search_corridor_debug{false};
     bool publish_cost_debug{true};
     std::size_t max_visualization_points{200'000};
     std::size_t max_measurement_visualization_patches{20'000};
@@ -394,6 +397,10 @@ private:
   // the weak-captured provider outside scene_source_mutex_; requires an
   // initial verified binding and re-checks the latest root source identity.
   bool TerrainSourceReady(std::string * detail);
+  bool PlanningSourceReady(std::string * detail);
+  std::optional<std::pair<const char *, const char *>> PlanningSnapshotFailure(
+    const MapSnapshot * snapshot) const;
+  void PublishPlanningReadiness();
   bool SubmitSourceObservation(
     SourceObservationSnapshot observation,
     const std::string & reason);
@@ -503,6 +510,9 @@ private:
   void PublishCorridor(
     const MapSnapshot & snapshot,
     const std::vector<PathPose> & path);
+  void PublishSearchCorridors(
+    const MapSnapshot * snapshot, const SearchResult & search,
+    std::uint64_t request_id, bool committed);
   void PublishCost(const std::vector<PathPose> & path);
   void PublishVersion(
     const MapSnapshot & snapshot,
@@ -553,6 +563,7 @@ private:
     source_observation_subscription_;
   rclcpp::TimerBase::SharedPtr expiry_timer_;
   rclcpp::TimerBase::SharedPtr perception_timer_;
+  rclcpp::TimerBase::SharedPtr planning_readiness_timer_;
   rclcpp::TimerBase::SharedPtr terrain_visualization_timer_;
   // Dedicated mutually-exclusive group: map publication only queues a cheap
   // latest snapshot, while this timer owns the expensive terrain build/publish
@@ -588,10 +599,13 @@ private:
     coarse_publisher_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
     corridor_publisher_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
+    search_corridor_publisher_;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr
     cost_publisher_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_publisher_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr version_publisher_;
+  std::unique_ptr<dddmr_sys_core::PlannerDiagnostics> planner_diagnostics_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr fallback_publisher_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
     wheel_debug_publisher_;

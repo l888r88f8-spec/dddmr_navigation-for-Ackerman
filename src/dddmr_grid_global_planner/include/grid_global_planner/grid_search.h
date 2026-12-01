@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -184,6 +185,8 @@ struct PathPose
   double signed_arc_length_m{0.0};
   double cumulative_distance_m{0.0};
   double cumulative_cost{0.0};
+  // Present on replayed poses when collecting search-corridor diagnostics.
+  std::optional<std::array<Point3, kWheelCount>> wheel_contacts;
 };
 
 // BudgetTracker inline implementations. The tracker is header-only so every
@@ -321,6 +324,12 @@ struct SearchStats
   double body_check_ms{0.0};
   std::size_t support_sample_count{0};
   std::size_t support_branch_combinations{0};
+  // Motion primitives rejected because at least one evaluated wheel contact
+  // left the active corridor. This is counted at the existing corridor test in
+  // grid_hybrid_astar.cpp and is separate from support/collision rejections and
+  // from a discrete no-route result. Full-fine fallback has no corridor, so it
+  // does not increment this counter.
+  std::size_t wheel_outside_corridor_rejections{0};
   // Rejection counts indexed by SupportRejection. This is an actual count of
   // evaluated wheel-support outcomes, not a confidence value.
   std::array<std::size_t,
@@ -330,6 +339,32 @@ struct SearchStats
   // query counts above remain instrumented lower bounds and latency is omitted.
   bool detailed_query_timing{false};
 };
+
+enum class UnresolvedTerrainEndpoint { kNone, kStart, kGoal, kBoth };
+
+struct SearchCorridorTrace
+{
+  std::size_t route_index{0};
+  std::vector<CoarseSurfaceId> coarse_route;
+  double margin_m{0.0};
+  SearchStatus status{SearchStatus::kNoRoute};
+  // Exact start-turnaround context used for this route's corridor builds, so
+  // diagnostics reconstruct the same augmented mask. active records whether
+  // the builder actually merged the disk for the recorded status.
+  CorridorStartTurnaround start_turnaround{};
+};
+
+struct SearchCorridorExit
+{
+  std::size_t path_index{0};
+  std::size_t wheel_index{0};
+  Point3 contact{};
+  double distance_m{0.0};
+};
+
+std::optional<SearchCorridorExit> FindFirstSearchCorridorExit(
+  const TerrainSnapshot & terrain, const Corridor & corridor,
+  const std::vector<PathPose> & path);
 
 struct SearchResult
 {
@@ -347,6 +382,8 @@ struct SearchResult
   // traversability model names how that search accepted poses.
   std::string search_algorithm{"ackermann_hybrid_astar"};
   std::string traversability_model{"full_wheel"};
+  UnresolvedTerrainEndpoint unresolved_endpoint{UnresolvedTerrainEndpoint::kNone};
+  std::vector<SearchCorridorTrace> search_corridors;
 
   bool ok() const noexcept {return status == SearchStatus::kSuccess;}
 };
@@ -436,6 +473,12 @@ struct HybridSearchOptions
   // coarse summary already pinned in MapSnapshot. When no matching coarse map is
   // present the fine search runs directly.
   bool use_coarse_guidance{true};
+  // Opt-in experimental fast path. When enabled, a non-empty
+  // HybridSearchRequest::graph_guidance is tried once as a graph-seeded fine
+  // corridor before the normal coarse/fallback pipeline. The graph path is
+  // guidance only: RunFineSearch still performs every kinematic, terrain,
+  // obstacle and reconstruction check, and pinned validation is unchanged.
+  bool enable_graph_guided_fast_path{false};
   // Deprecated compatibility flag. It is kept so existing callers compile, but
   // it is intentionally false and ignored: coarse construction is not a search
   // responsibility and a coarse no-route is never authoritative.
@@ -459,6 +502,11 @@ struct HybridSearchRequest
   double goal_heading{0.0};
   bool has_goal_heading{false};
   SearchBudget budget{};
+  bool record_search_corridors{false};
+  // Optional precomputed graph route in base-origin coordinates. It is used to
+  // build one bounded fine corridor for the opt-in fast path; it is never
+  // returned as the trajectory or used as a command output.
+  std::vector<Point3> graph_guidance;
 };
 
 // Ackermann Hybrid A* over the fixed fine snapshot. It owns no map update lock,

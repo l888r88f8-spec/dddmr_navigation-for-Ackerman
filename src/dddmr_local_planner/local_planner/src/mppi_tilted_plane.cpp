@@ -347,6 +347,16 @@ bool buildMppiTiltedPlaneScene(
     return false;
   }
 
+  if(!std::isfinite(grid_config.min_obstacle_z) ||
+     !std::isfinite(grid_config.max_obstacle_z) ||
+     grid_config.min_obstacle_z > grid_config.max_obstacle_z)
+  {
+    if(error != nullptr){
+      *error = "planar obstacle height band is invalid";
+    }
+    return false;
+  }
+
   scene->raw_obstacle_points = raw_obstacles.points.size();
   pcl::PointCloud<pcl::PointXYZI> plane_points;
   plane_points.reserve(raw_obstacles.points.size());
@@ -360,7 +370,9 @@ bool buildMppiTiltedPlaneScene(
     const Eigen::Vector3d plane_point = frame.toPlanePoint(planner_point);
     // One shared predicate keeps the band rule identical here, in the grid
     // query and in the device kernel, including its inclusive edges.
-    if(!mppiPlanarObstacleBandContains(plane_point.z())){
+    if(!mppiPlanarObstacleBandContains(
+        plane_point.z(), grid_config.min_obstacle_z, grid_config.max_obstacle_z))
+    {
       continue;
     }
     pcl::PointXYZI flattened;
@@ -380,6 +392,60 @@ bool buildMppiTiltedPlaneScene(
   if(!buildMppiPlanarObstacleGrid(plane_points, grid_config, &scene->grid, error)){
     return false;
   }
+  if(!buildPlanarPath(
+      planner_path, frame, &scene->path, &scene->path_length, error))
+  {
+    return false;
+  }
+
+  scene->valid = true;
+  return true;
+}
+
+bool buildMppiTiltedPlaneSceneFromGrid(
+  MppiPlanarObstacleGrid && grid,
+  std::size_t raw_obstacle_points,
+  const std::vector<geometry_msgs::msg::PoseStamped> & planner_path,
+  const std::vector<pcl::PointXYZ> & base_cuboid_vertices,
+  const MppiPlanarFrame & frame,
+  MppiPlanarScene * scene,
+  std::string * error)
+{
+  if(error != nullptr){
+    error->clear();
+  }
+  if(scene == nullptr){
+    if(error != nullptr){
+      *error = "planar scene output is null";
+    }
+    return false;
+  }
+  *scene = MppiPlanarScene{};
+  if(!frame.valid){
+    if(error != nullptr){
+      *error = "frozen plane frame is invalid";
+    }
+    return false;
+  }
+  if(!grid.valid){
+    if(error != nullptr){
+      *error = "prebuilt planar obstacle grid is invalid";
+    }
+    return false;
+  }
+  scene->frame = frame;
+  scene->body = mppiPlanarBodyRectFromCuboid(base_cuboid_vertices);
+  if(!scene->body.valid){
+    if(error != nullptr){
+      *error = "configured body envelope has no usable 2-D rectangle";
+    }
+    return false;
+  }
+
+  scene->grid = std::move(grid);
+  scene->raw_obstacle_points = raw_obstacle_points;
+  scene->filtered_obstacle_points = scene->grid.point_count;
+
   if(!buildPlanarPath(
       planner_path, frame, &scene->path, &scene->path_length, error))
   {
@@ -438,6 +504,148 @@ bool validateMppiPlanarBodyEnvelope(
     return false;
   }
   return true;
+}
+
+MppiPlanarBypassProgressTarget makeMppiPlanarBypassProgressTarget(
+  const MppiPlanarScene & scene)
+{
+  MppiPlanarBypassProgressTarget target;
+  if(!scene.valid || scene.blocked_path_points < 3){
+    return target;
+  }
+  const auto & path = scene.path;
+  const auto nearest = std::min_element(path.begin(), path.end(),
+      [](const MppiPathPoint & a, const MppiPathPoint & b) {
+        return a.x * a.x + a.y * a.y < b.x * b.x + b.y * b.y;
+      });
+  const auto first_blocked = std::find_if(nearest, path.end(),
+      [](const MppiPathPoint & point) {return !point.obstacle_free;});
+  if(first_blocked == path.end()){
+    return target;
+  }
+  const auto first_free = std::find_if(first_blocked, path.end(),
+      [](const MppiPathPoint & point) {return point.obstacle_free;});
+  const auto & last_blocked = *(first_free - 1);
+  target.entry = Eigen::Vector2d(first_blocked->x, first_blocked->y);
+  target.entry_direction = Eigen::Vector2d(
+    std::cos(first_blocked->yaw), std::sin(first_blocked->yaw));
+  target.exit = Eigen::Vector2d(last_blocked.x, last_blocked.y);
+  target.exit_direction = Eigen::Vector2d(
+    std::cos(last_blocked.yaw), std::sin(last_blocked.yaw));
+  target.body_radius = std::hypot(
+    std::max(std::abs(scene.body.x_min), std::abs(scene.body.x_max)),
+    std::max(std::abs(scene.body.y_min), std::abs(scene.body.y_max)));
+  target.exit_observed = first_free != path.end() && target.exit_direction.allFinite();
+  // An obstructed route folding behind the vehicle needs the normal recovery
+  // policy. This gate describes a forward bypass on the current route leg.
+  target.valid = std::isfinite(target.body_radius) && target.entry.allFinite() &&
+    target.entry_direction.x() > 0.25 &&
+    target.entry.dot(target.entry_direction) >= -target.body_radius;
+  return target;
+}
+
+MppiBypassProgress evaluateMppiPlanarBypassProgress(
+  const MppiPlanarBypassProgressTarget & target,
+  const MppiScoredTrajectory & trajectory, const MppiBypassSide side,
+  const double model_dt, const std::size_t command_index)
+{
+  constexpr double kMinCommandSpeed = 0.05;
+  constexpr double kEarlyForwardDistance = 0.08;
+  constexpr double kMinLateralOffset = 0.08;
+  constexpr double kLateralAdvance = 0.08;
+  const double cleared_lateral_offset = std::max(0.35, 0.7 * target.body_radius);
+  if(!target.valid || side == MppiBypassSide::Neutral || trajectory.points.empty() ||
+    !std::isfinite(model_dt) || model_dt <= 0.0 ||
+    command_index >= trajectory.controls.size() ||
+    !(trajectory.controls[command_index].vx > kMinCommandSpeed))
+  {
+    return MppiBypassProgress::None;
+  }
+  const auto early_steps = static_cast<std::size_t>(std::min(
+      static_cast<double>(trajectory.points.size()), std::ceil(1.0 / model_dt)));
+  const auto & early = trajectory.points[early_steps - 1];
+  if(!(early.x >= kEarlyForwardDistance *
+    std::min(1.0, static_cast<double>(early_steps) * model_dt)))
+  {
+    return MppiBypassProgress::None;
+  }
+
+  const Eigen::Vector2d outward = static_cast<double>(side) *
+    Eigen::Vector2d(-target.entry_direction.y(), target.entry_direction.x());
+  const double start_side = -target.entry.dot(outward);
+  const double start_along = -target.entry.dot(target.entry_direction);
+  double previous_along = start_along;
+  double previous_side = start_side;
+  double max_side = start_side;
+  bool crossed_entry = start_along >= 0.0 && start_side >= kMinLateralOffset;
+  if(!crossed_entry){
+    for(const auto & point : trajectory.points){
+      const Eigen::Vector2d relative = Eigen::Vector2d(point.x, point.y) - target.entry;
+      const double along = relative.dot(target.entry_direction);
+      const double signed_side = relative.dot(outward);
+      if(!std::isfinite(along) || !std::isfinite(signed_side)){
+        return MppiBypassProgress::None;
+      }
+      max_side = std::max(max_side, signed_side);
+      if(previous_along < 0.0 && along >= 0.0){
+        const double fraction = -previous_along / (along - previous_along);
+        if(previous_side + fraction * (signed_side - previous_side) < kMinLateralOffset){
+          return MppiBypassProgress::None;
+        }
+        crossed_entry = true;
+        break;
+      }
+      previous_along = along;
+      previous_side = signed_side;
+    }
+  }
+
+  if(!crossed_entry && max_side < cleared_lateral_offset &&
+    max_side - start_side < kLateralAdvance)
+  {
+    return MppiBypassProgress::None;
+  }
+  const auto & last = trajectory.points.back();
+  const Eigen::Vector2d exit_delta = Eigen::Vector2d(last.x, last.y) - target.exit;
+  if(target.exit_observed && (crossed_entry || start_along >= 0.0) &&
+    exit_delta.dot(target.exit_direction) > target.body_radius)
+  {
+    return MppiBypassProgress::Passed;
+  }
+  return MppiBypassProgress::Approaching;
+}
+
+double mppiPlanarGoalApproachDelayCost(
+  const MppiPlanarFrame & frame, const Eigen::Vector2d & goal_offset_map_xy,
+  const double goal_tolerance, const std::vector<MppiTrajectoryPoint> & points,
+  const double model_dt)
+{
+  const double initial_gap = goal_offset_map_xy.norm() - goal_tolerance;
+  if(!frame.valid || !std::isfinite(initial_gap) || initial_gap <= 0.0 ||
+    points.empty() || !std::isfinite(model_dt) || model_dt <= 0.0)
+  {
+    return 0.0;
+  }
+
+  constexpr double kGapNormalizationFloor = 0.025;
+  constexpr double kMaxNormalizedGap = 2.0;
+  const double scale = std::max(kGapNormalizationFloor, initial_gap);
+  const auto count = static_cast<std::size_t>(std::min(
+      static_cast<double>(points.size()), std::ceil(1.0 / model_dt)));
+  const Eigen::Matrix2d planner_xy_from_plane =
+    frame.planner_to_base.linear().topLeftCorner<2, 2>();
+  double cost = 0.0;
+  for(std::size_t i = 0; i < count; ++i){
+    const auto & point = points[i];
+    const Eigen::Vector2d delta = goal_offset_map_xy -
+      planner_xy_from_plane * Eigen::Vector2d(point.x, point.y);
+    if(!delta.allFinite()){
+      return kMaxNormalizedGap;
+    }
+    const double gap = std::max(0.0, delta.norm() - goal_tolerance);
+    cost += std::min(gap / scale, kMaxNormalizedGap);
+  }
+  return cost / static_cast<double>(count);
 }
 
 Eigen::Vector3d mppiPlanarPointToPlanner(

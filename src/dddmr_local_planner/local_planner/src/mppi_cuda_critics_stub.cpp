@@ -54,7 +54,8 @@ bool MppiCudaCritics::scoreDevice(
   const MppiCriticData & data,
   const MppiCudaTrajectoryBatchView &,
   MppiCriticResult & result,
-  std::string & error)
+  std::string & error,
+  const MppiCudaDevicePostProcess *)
 {
   return score(config, data, result, error);
 }

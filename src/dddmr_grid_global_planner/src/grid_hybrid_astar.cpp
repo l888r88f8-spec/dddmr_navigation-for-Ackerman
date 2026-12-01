@@ -41,6 +41,15 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 
+// Opt-in graph-guided fast path. The graph corridor is one bounded trial before
+// the normal pipeline; it never consumes more than this local slice and never
+// extends the caller's deadline.
+constexpr double kGraphGuideTangentBaselineM = 0.8;
+constexpr std::chrono::milliseconds kGraphGuidedFastDeadline{1500};
+constexpr std::size_t kGraphGuidedFastSampleCap = 500'000;
+constexpr double kGraphGuidedFastHeuristicWeight = 2.0;
+constexpr double kCoarseCorridorHeuristicWeight = 1.25;
+
 // Defined below; the primitive expansion/replay helpers above it call this.
 void RecordEvaluationTiming(
   SearchStats * stats,
@@ -189,7 +198,7 @@ HybridStateKey MakeStateKey(
   double heading_bin_rad)
 {
   HybridStateKey key;
-  const double bin_size = std::max(0.01, 0.5 * terrain.resolution());
+  const double bin_size = std::max(0.01, terrain.resolution());
   key.x_bin = static_cast<std::int64_t>(
     std::floor(query.center.x / bin_size));
   key.y_bin = static_cast<std::int64_t>(
@@ -324,6 +333,10 @@ ArcOutcome SimulateArc(
           wheel.contact, terrain.origin_x(), terrain.origin_y(),
           terrain.resolution());
         if (!cell.has_value() || !corridor->ContainsFineCell(*cell)) {
+          // One count per rejected primitive, at the existing wheel/corridor
+          // rejection. This remains separate from no-route and from the
+          // support/collision rejection histogram.
+          ++stats->wheel_outside_corridor_rejections;
           outcome.status = SearchStatus::kNoRoute;
           outcome.detail = "primitive leaves the corridor";
           return outcome;
@@ -507,7 +520,7 @@ StageOutcome ReconstructPath(
   const std::vector<HybridNode> & nodes, std::size_t goal_index,
   const WheelSupportEvaluation & start_evaluation,
   const WheelSupportQuery & start_query, const CorridorView * corridor,
-  BudgetTracker * budget, SearchStats * stats)
+  BudgetTracker * budget, SearchStats * stats, bool record_wheel_contacts)
 {
   StageOutcome outcome;
   if (budget == nullptr) {
@@ -652,6 +665,12 @@ StageOutcome ReconstructPath(
         MakePathPose(
           evaluation, query, node.direction, node.steer, signed_step,
           cumulative_distance, cumulative_cost));
+      if (record_wheel_contacts) {
+        auto & contacts = outcome.path.back().wheel_contacts.emplace();
+        for (std::size_t wheel = 0; wheel < kWheelCount; ++wheel) {
+          contacts[wheel] = evaluation.wheels[wheel].contact;
+        }
+      }
       outcome.node_path.push_back(evaluation.branch_nodes[0]);
       previous = evaluation;
     }
@@ -673,6 +692,152 @@ StageOutcome ReconstructPath(
   return outcome;
 }
 
+struct CorridorHeuristic
+{
+  std::unordered_map<TerrainNodeId, double> dist_to_goal;
+
+  double Evaluate(
+    const Pose2D & pose,
+    const WheelSupportEvaluation & evaluation,
+    const Point3 & goal) const noexcept
+  {
+    const double euclid = std::hypot(goal.x - pose.x, goal.y - pose.y);
+    if (dist_to_goal.empty()) {
+      return euclid;
+    }
+    double best = kInfinity;
+    for (const TerrainNodeId id : evaluation.branch_nodes) {
+      if (id == kInvalidTerrainNodeId) {
+        continue;
+      }
+      const auto it = dist_to_goal.find(id);
+      if (it != dist_to_goal.end() && it->second < best) {
+        best = it->second;
+      }
+    }
+    if (!std::isfinite(best)) {
+      return euclid;
+    }
+    return std::max(euclid, best);
+  }
+};
+
+CorridorHeuristic BuildCorridorHeuristic(
+  const TerrainSnapshot & terrain,
+  const ObstacleDistanceField & distance_field,
+  const Point3 & goal,
+  double goal_tolerance_m,
+  const CorridorView * corridor,
+  BudgetTracker * budget)
+{
+  CorridorHeuristic heuristic;
+  if (corridor == nullptr || !goal.IsFinite()) {
+    return heuristic;
+  }
+  const auto goal_cell = FineCellOf(
+    goal, terrain.origin_x(), terrain.origin_y(), terrain.resolution());
+  if (!goal_cell.has_value()) {
+    return heuristic;
+  }
+  const double search_radius_m =
+    std::max(goal_tolerance_m, terrain.resolution());
+  const int radius_cells = std::clamp(
+    static_cast<int>(std::ceil(search_radius_m / terrain.resolution())),
+    1, 3);
+  TerrainNodeId seed_id = kInvalidTerrainNodeId;
+  double best_seed_score = kInfinity;
+  for (int dx = -radius_cells; dx <= radius_cells; ++dx) {
+    for (int dy = -radius_cells; dy <= radius_cells; ++dy) {
+      const FineCellIndex cell{goal_cell->x + dx, goal_cell->y + dy};
+      if (!corridor->ContainsFineCell(cell)) {
+        continue;
+      }
+      const auto * ids = terrain.FindNodesInCell(cell);
+      if (ids == nullptr) {
+        continue;
+      }
+      for (const TerrainNodeId id : *ids) {
+        if (!distance_field.IsTraversable(id)) {
+          continue;
+        }
+        const TerrainNode * node = terrain.FindNode(id);
+        if (node == nullptr) {
+          continue;
+        }
+        const double xy_dist = std::hypot(
+          node->representative.x - goal.x,
+          node->representative.y - goal.y);
+        if (xy_dist > search_radius_m + terrain.resolution()) {
+          continue;
+        }
+        const double score =
+          std::abs(node->representative.z - goal.z) * 4.0 + xy_dist;
+        if (score < best_seed_score ||
+          (score == best_seed_score && id < seed_id))
+        {
+          best_seed_score = score;
+          seed_id = id;
+        }
+      }
+    }
+  }
+  if (seed_id == kInvalidTerrainNodeId) {
+    return heuristic;
+  }
+
+  using QueueEntry = std::pair<double, TerrainNodeId>;
+  std::priority_queue<QueueEntry, std::vector<QueueEntry>,
+    std::greater<QueueEntry>> open;
+  heuristic.dist_to_goal.reserve(1024);
+  heuristic.dist_to_goal.emplace(seed_id, 0.0);
+  open.emplace(0.0, seed_id);
+  std::size_t popped = 0;
+  while (!open.empty()) {
+    if ((popped & 0xFFU) == 0U && budget != nullptr &&
+      budget->Check() != BudgetTracker::Status::kOk)
+    {
+      break;
+    }
+    const auto [dist, current_id] = open.top();
+    open.pop();
+    ++popped;
+    const auto cur_it = heuristic.dist_to_goal.find(current_id);
+    if (cur_it == heuristic.dist_to_goal.end() ||
+      dist > cur_it->second + 1.0e-12)
+    {
+      continue;
+    }
+    const TerrainNode * current_node = terrain.FindNode(current_id);
+    const auto * neighbors = terrain.ConnectedNeighbors(current_id);
+    if (current_node == nullptr || neighbors == nullptr) {
+      continue;
+    }
+    for (const TerrainNodeId neighbor_id : *neighbors) {
+      if (!distance_field.IsTraversable(neighbor_id)) {
+        continue;
+      }
+      const TerrainNode * neighbor_node = terrain.FindNode(neighbor_id);
+      if (neighbor_node == nullptr ||
+        !corridor->ContainsFineCell(neighbor_node->cell))
+      {
+        continue;
+      }
+      const double step = std::hypot(
+        neighbor_node->representative.x - current_node->representative.x,
+        neighbor_node->representative.y - current_node->representative.y);
+      const double candidate = dist + step;
+      const auto existing = heuristic.dist_to_goal.find(neighbor_id);
+      if (existing == heuristic.dist_to_goal.end() ||
+        candidate + 1.0e-12 < existing->second)
+      {
+        heuristic.dist_to_goal[neighbor_id] = candidate;
+        open.emplace(candidate, neighbor_id);
+      }
+    }
+  }
+  return heuristic;
+}
+
 // Runs the fine Hybrid A* stage. A null corridor means the full fine map.
 StageOutcome RunFineSearch(
   const TerrainSnapshot & terrain, const MapSnapshot & map,
@@ -681,9 +846,13 @@ StageOutcome RunFineSearch(
   const HybridSearchOptions & options, const AckermannGeometry & geometry,
   const HybridSearchRequest & request, const Pose2D & start_pose,
   const WheelSupportEvaluation & start_evaluation,
-  const CorridorView * corridor, BudgetTracker * budget, SearchStats * stats)
+  const CorridorView * corridor, BudgetTracker * budget, SearchStats * stats,
+  double heuristic_weight = 1.0)
 {
   StageOutcome outcome;
+  if (!std::isfinite(heuristic_weight) || heuristic_weight <= 0.0) {
+    heuristic_weight = 1.0;
+  }
   const WheelSupportQuery start_query{request.start, request.start_heading,
     0.0, false, {}};
   const double start_to_goal =
@@ -703,13 +872,18 @@ StageOutcome RunFineSearch(
     return outcome;
   }
 
+  const CorridorHeuristic heuristic = BuildCorridorHeuristic(
+    terrain, distance_field, request.goal,
+    options.goal_position_tolerance_m, corridor, budget);
+
   std::vector<HybridNode> nodes;
   nodes.reserve(1024);
   HybridNode start_node;
   start_node.pose = start_pose;
   start_node.evaluation = start_evaluation;
   start_node.g = 0.0;
-  start_node.f = start_to_goal;
+  start_node.f = heuristic_weight *
+    heuristic.Evaluate(start_pose, start_evaluation, request.goal);
   nodes.push_back(start_node);
 
   std::unordered_map<HybridStateKey, std::size_t, HybridStateKeyHash>
@@ -847,10 +1021,8 @@ StageOutcome RunFineSearch(
         node.evaluation = arc.evaluation;
         node.parent = current_index;
         node.g = arc.cost;
-        node.f = arc.cost +
-          std::hypot(
-          request.goal.x - arc.pose.x,
-          request.goal.y - arc.pose.y);
+        node.f = arc.cost + heuristic_weight *
+          heuristic.Evaluate(arc.pose, arc.evaluation, request.goal);
         node.steer = steer;
         node.arc_length = signed_length;
         node.direction = direction;
@@ -888,7 +1060,8 @@ StageOutcome RunFineSearch(
   const auto reconstruction_start = std::chrono::steady_clock::now();
   StageOutcome reconstructed = ReconstructPath(
     terrain, map, distance_field, evaluator, options, geometry, nodes,
-    goal_index, start_evaluation, start_query, corridor, budget, stats);
+    goal_index, start_evaluation, start_query, corridor, budget, stats,
+    request.record_search_corridors && corridor == nullptr);
   stats->reconstruction_ms += DurationToMs(
     std::chrono::steady_clock::now() - reconstruction_start);
   return reconstructed;
@@ -1214,6 +1387,28 @@ SearchResult Finalize(
 
 }  // namespace
 
+std::optional<SearchCorridorExit> FindFirstSearchCorridorExit(
+  const TerrainSnapshot & terrain, const Corridor & corridor,
+  const std::vector<PathPose> & path)
+{
+  // The search tests incoming motion samples, starting after the root pose.
+  for (std::size_t index = 1; index < path.size(); ++index) {
+    const auto & pose = path[index];
+    if (!pose.wheel_contacts) {
+      continue;
+    }
+    for (std::size_t wheel = 0; wheel < pose.wheel_contacts->size(); ++wheel) {
+      const auto & contact = (*pose.wheel_contacts)[wheel];
+      const auto cell = FineCellOf(
+        contact, terrain.origin_x(), terrain.origin_y(), terrain.resolution());
+      if (!cell || !std::binary_search(corridor.cells.begin(), corridor.cells.end(), *cell)) {
+        return SearchCorridorExit{index, wheel, contact, pose.cumulative_distance_m};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 AckermannHybridAStar::AckermannHybridAStar(
   VehicleCapabilityConfig vehicle, WheelSupportOptions wheel_options,
   ObstacleDistanceOptions distance_options, HybridSearchOptions search_options)
@@ -1374,6 +1569,119 @@ SearchResult AckermannHybridAStar::Search(
     return Finalize(std::move(result), start_time);
   }
 
+  if (options_.enable_graph_guided_fast_path && !request.graph_guidance.empty()) {
+    // The graph route only seeds one fine corridor. RunFineSearch below still
+    // owns every kinematic, terrain, obstacle, goal-connection and
+    // reconstruction check, so success here has the same path contract as the
+    // normal fine stages.
+    const auto trial_start = std::chrono::steady_clock::now();
+    const BudgetTracker::Status pre_trial = budget.Check();
+    if (pre_trial == BudgetTracker::Status::kCancelled) {
+      result.status = SearchStatus::kCancelled;
+      result.detail = "hybrid search cancelled before graph-guided fast path";
+      return Finalize(std::move(result), start_time);
+    }
+    if (pre_trial == BudgetTracker::Status::kOk) {
+      const Point3 * start_turnaround_center = nullptr;
+      double start_turnaround_radius_m = 0.0;
+      if (!options_.allow_reverse &&
+        std::isfinite(options_.corridor.start_turnaround_radius_m) &&
+        options_.corridor.start_turnaround_radius_m > 0.0)
+      {
+        // Compare the first substantial guide direction with the vehicle
+        // heading. If it opposes a forward-only start, add the same bounded
+        // turnaround disk used by the coarse route path. The start->goal chord
+        // is the prototype fallback when the guide has no substantial point.
+        double tangent_x = request.goal.x - request.start.x;
+        double tangent_y = request.goal.y - request.start.y;
+        for (const Point3 & point : request.graph_guidance) {
+          if (!point.IsFinite()) {
+            continue;
+          }
+          const double dx = point.x - request.start.x;
+          const double dy = point.y - request.start.y;
+          if (std::hypot(dx, dy) >= kGraphGuideTangentBaselineM) {
+            tangent_x = dx;
+            tangent_y = dy;
+            break;
+          }
+        }
+        const double heading_x = std::cos(request.start_heading);
+        const double heading_y = std::sin(request.start_heading);
+        if (tangent_x * heading_x + tangent_y * heading_y < 0.0) {
+          start_turnaround_center = &request.start;
+          start_turnaround_radius_m =
+            options_.corridor.start_turnaround_radius_m;
+        }
+      }
+      const Corridor corridor = corridor_builder.BuildAroundPoses(
+        terrain, request.graph_guidance, options_.corridor.initial_margin_m,
+        start_turnaround_center, start_turnaround_radius_m);
+      if (corridor.cells.empty()) {
+        result.stages.push_back("graph_guided_fast_no_corridor");
+      } else {
+        // A non-matching coarse overlay must not be passed to CorridorView; the
+        // fine corridor and fine evaluator are valid without it.
+        const std::shared_ptr<const CoarseTerrainMap> view_coarse =
+          map.CoarseMatchesFine() ? map.coarse_terrain() : nullptr;
+        CorridorView view(map.fine_terrain(), view_coarse, corridor.cells);
+        ++result.stats.corridor_runs;
+        SearchBudget trial_budget = request.budget;
+        trial_budget.has_deadline = true;
+        const auto trial_deadline =
+          std::chrono::steady_clock::now() + kGraphGuidedFastDeadline;
+        trial_budget.deadline = request.budget.has_deadline ?
+          std::min(trial_deadline, request.budget.deadline) : trial_deadline;
+        trial_budget.max_samples = std::min(
+          budget.remaining_samples(), kGraphGuidedFastSampleCap);
+        if (trial_budget.max_samples == 0) {
+          result.stages.push_back("graph_guided_fast_no_samples");
+        } else {
+          BudgetTracker trial_tracker(trial_budget);
+          const auto fine_start = std::chrono::steady_clock::now();
+          StageOutcome stage = RunFineSearch(
+            terrain, map, *distance_field, evaluator_, options_, geometry,
+            request, start_pose, start_evaluation, &view, &trial_tracker,
+            &result.stats, kGraphGuidedFastHeuristicWeight);
+          result.stats.fine_ms += DurationToMs(
+            std::chrono::steady_clock::now() - fine_start);
+          // Debit only what the trial actually used so the normal pipeline
+          // keeps the rest of the caller's sample allowance.
+          const std::size_t trial_samples = trial_tracker.samples();
+          if (trial_samples > 0) {
+            (void)budget.ConsumeSamples(trial_samples);
+          }
+          result.stages.push_back(
+            "graph_guided_fast_trial_ms=" + std::to_string(
+              static_cast<long long>(
+                DurationToMs(
+                  std::chrono::steady_clock::now() - trial_start))));
+          if (stage.status == SearchStatus::kSuccess) {
+            result.status = SearchStatus::kSuccess;
+            result.detail = stage.detail;
+            result.path = std::move(stage.path);
+            result.node_path = std::move(stage.node_path);
+            result.stages.push_back("graph_guided_fast_success");
+            return Finalize(std::move(result), start_time);
+          }
+          if (stage.status == SearchStatus::kCancelled) {
+            result.status = SearchStatus::kCancelled;
+            result.detail = stage.detail;
+            result.stages.push_back("graph_guided_fast_cancelled");
+            return Finalize(std::move(result), start_time);
+          }
+          result.stages.push_back(
+            stage.status == SearchStatus::kBudgetExhausted ?
+            "graph_guided_fast_local_budget" :
+            "graph_guided_fast_no_route");
+        }
+      }
+    }
+    // Local no-route, local timeout, no corridor or no samples all fall through
+    // to the unchanged coarse/full pipeline. The parent deadline and cancel
+    // flag remain authoritative.
+  }
+
   std::shared_ptr<const CoarseTerrainMap> coarse = map.coarse_terrain();
   const std::shared_ptr<const CoarseObstacleOverlay> coarse_obstacles =
     map.coarse_obstacle_overlay();
@@ -1440,11 +1748,26 @@ SearchResult AckermannHybridAStar::Search(
       }
     }
     result.stages.push_back("coarse_routes=" + std::to_string(routes.size()));
+    CorridorStartTurnaround start_turnaround;
+    start_turnaround.start = request.start;
+    start_turnaround.start_heading = request.start_heading;
+    start_turnaround.allow_reverse = options_.allow_reverse;
+    start_turnaround.radius_m = options_.corridor.start_turnaround_radius_m;
     const std::vector<double> margins = corridor_builder.MarginSchedule();
-    for (const auto & route : routes) {
+    for (std::size_t route_index = 0; route_index < routes.size(); ++route_index) {
+      const auto & route = routes[route_index];
+      bool start_turnaround_reported = false;
       for (const double margin : margins) {
+        bool start_turnaround_applied = false;
         const Corridor corridor = corridor_builder.BuildAroundCoarseRoute(
-          terrain, *coarse, route, margin);
+          terrain, *coarse, route, margin, start_turnaround,
+          &start_turnaround_applied);
+        if (start_turnaround_applied && !start_turnaround_reported) {
+          result.stages.push_back(
+            "corridor_start_turnaround_route=" +
+            std::to_string(route_index));
+          start_turnaround_reported = true;
+        }
         if (corridor.cells.empty()) {
           continue;
         }
@@ -1455,9 +1778,27 @@ SearchResult AckermannHybridAStar::Search(
         StageOutcome stage = RunFineSearch(
           terrain, map, *distance_field, evaluator_, options_, geometry,
           request, start_pose, start_evaluation, &view, &budget,
-          &result.stats);
+          &result.stats, kCoarseCorridorHeuristicWeight);
         result.stats.fine_ms += DurationToMs(
           std::chrono::steady_clock::now() - fine_start);
+        if (request.record_search_corridors) {
+          if (result.search_corridors.empty() ||
+            result.search_corridors.back().route_index != route_index)
+          {
+            SearchCorridorTrace trace;
+            trace.route_index = route_index;
+            trace.coarse_route = route;
+            trace.margin_m = margin;
+            trace.status = stage.status;
+            trace.start_turnaround = start_turnaround;
+            result.search_corridors.push_back(std::move(trace));
+          } else {
+            result.search_corridors.back().margin_m = margin;
+            result.search_corridors.back().status = stage.status;
+            result.search_corridors.back().start_turnaround =
+              start_turnaround;
+          }
+        }
         if (stage.status == SearchStatus::kSuccess) {
           result.status = SearchStatus::kSuccess;
           result.detail = stage.detail;

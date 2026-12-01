@@ -574,7 +574,16 @@ SearchResult GridGraphAStar::Search(
   result.stats.map_queries += 2;
   if (start == nullptr || goal == nullptr) {
     result.status = SearchStatus::kInvalidRequest;
-    result.detail = "start/goal node could not be resolved unambiguously";
+    if (!start && !goal) {
+      result.unresolved_endpoint = UnresolvedTerrainEndpoint::kBoth;
+      result.detail = "neither start nor goal could be resolved onto the terrain";
+    } else if (!start) {
+      result.unresolved_endpoint = UnresolvedTerrainEndpoint::kStart;
+      result.detail = "start could not be resolved onto the terrain";
+    } else {
+      result.unresolved_endpoint = UnresolvedTerrainEndpoint::kGoal;
+      result.detail = "goal could not be resolved onto the terrain";
+    }
     return finish();
   }
   result.stats.obstacle_queries += 2;

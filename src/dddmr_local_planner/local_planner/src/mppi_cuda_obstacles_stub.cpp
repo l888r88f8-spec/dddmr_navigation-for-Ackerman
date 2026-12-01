@@ -53,6 +53,15 @@ public:
     return false;
   }
 
+  bool bindPlanarDeviceScene(
+    const MppiPlanarObstacleGridView &,
+    std::string & error) override
+  {
+    upload_called_ = true;
+    error = kNoCudaReason;
+    return false;
+  }
+
   bool rolloutPlanarBatch(
     const MppiPlanarBodyRect &,
     const std::vector<MppiCandidate> & candidates,

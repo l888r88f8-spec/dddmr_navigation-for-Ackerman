@@ -65,6 +65,12 @@ struct MppiConfig
   // Recovery is opt-in and only starts after forward infeasibility.
   bool reverse_recovery_enabled = false;
   double reverse_max_speed = 0.15;
+  double reverse_bypass_max_speed = 0.32;
+  bool reverse_early_handoff_enabled = false;
+  double reverse_early_handoff_min_forward_travel = 0.30;
+  std::size_t reverse_early_handoff_cycles = 3;
+  double reverse_revalidate_near_distance = 2.0;
+  std::size_t reverse_far_invalid_cycles = 1;
   // Deprecated compatibility parameter, ignored. There is no accumulated travel cap.
   double reverse_episode_distance = 0.5;
   std::size_t reverse_structured_candidate_count = 8;
@@ -109,6 +115,13 @@ enum class MppiAvoidanceStage : int
 
 const char * toString(MppiAvoidanceStage stage);
 
+enum class MppiBypassProgress
+{
+  None,
+  Approaching,
+  Passed
+};
+
 struct MppiDirectionalContext
 {
   MppiDirectionalContext() = default;
@@ -135,6 +148,7 @@ struct MppiDirectionalContext
   double left_detour = 0.0;
   double right_detour = 0.0;
   bool detour_valid = false;
+  bool require_bypass_progress = false;
 };
 
 struct MppiAvoidanceState
@@ -154,6 +168,7 @@ struct MppiCandidateScore
   // Change in signed path offset over the first second of the rollout.
   // Positive means movement toward the path's left, regardless of steering sign.
   double signed_lateral_progress = std::numeric_limits<double>::quiet_NaN();
+  MppiBypassProgress bypass_progress = MppiBypassProgress::None;
 };
 
 bool mppiSequenceRespectsSpeedCap(
@@ -187,6 +202,7 @@ struct MppiResult
   std::size_t rejected_samples = 0;
   std::vector<MppiControl> optimal_sequence;
   std::vector<MppiControl> best_sample_sequence;
+  std::vector<MppiControl> bypass_fallback_sequence;
   double effective_sample_size = 0.0;
   double positive_weight_mass = 0.0;
   double negative_weight_mass = 0.0;
@@ -239,6 +255,8 @@ public:
   MppiControl debugNoiseAt(std::size_t sample_index, std::size_t step_index) const;
   const std::vector<MppiControl> & controlSequence() const;
   MppiAvoidanceState avoidanceState() const;
+  // Called after the planner independently validates this cycle's raw fallback.
+  bool useValidatedBypassFallback(MppiResult & result);
   bool reverseRecoveryActive() const;
   bool reverseMotionActive() const;
   double reverseDistanceUsed() const;
@@ -282,6 +300,7 @@ private:
     std::size_t phase_compatible_candidates = 0;
     bool bypass_guard_applied = false;
     std::size_t bypass_guard_removed = 0;
+    std::size_t bypass_fallback_index = std::numeric_limits<std::size_t>::max();
   };
 
   MppiConfig config_;
@@ -310,7 +329,9 @@ private:
   std::vector<MppiControl> reverse_control_sequence_;
   double reverse_distance_used_ = 0.0;
   double reverse_forward_travel_ = 0.0;
+  double reverse_bypass_forward_travel_ = 0.0;
   std::size_t reverse_forward_exit_cycles_ = 0;
+  std::size_t reverse_early_handoff_streak_ = 0;
   static constexpr std::size_t kSideSwitchConfirmCycles = 3;
   // A geometric side preference must persist over a much longer window than a
   // cost or infeasibility confirmation. The lateral profile is re-measured
@@ -373,6 +394,7 @@ private:
     const std::vector<bool> & collision_free,
     const std::vector<bool> & valid_structured,
     const std::vector<double> & lateral_progress,
+    const std::vector<MppiBypassProgress> & bypass_progress,
     bool select_directional_mode,
     const MppiDirectionalContext & directional_context,
     MppiBypassSide & bypass_side,
@@ -384,6 +406,12 @@ private:
   void smoothControlSequence(const MppiControl & measured_speed);
   void updateControlHistory(const MppiControl & command);
   void shiftControlSequence();
+  MppiResult optimizeBatchImpl(
+    const MppiControl & measured_speed,
+    const BatchScoreFunction & score_function,
+    const ModeSelectionFunction & mode_selection_function,
+    double runtime_speed_limit,
+    bool allow_reverse_fallback);
 };
 
 }  // namespace local_planner

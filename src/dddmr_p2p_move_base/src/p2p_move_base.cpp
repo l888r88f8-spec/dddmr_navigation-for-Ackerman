@@ -37,40 +37,8 @@
 #include <cstdint>
 #include <vector>
 
-#include <p2p_move_base/local_obstacle_layer_ros.h>
-#include <tf2/LinearMath/Transform.h>
-
 namespace p2p_move_base
 {
-namespace
-{
-void transformLocalPoints(
-  std::vector<LocalPoint> * points,
-  const geometry_msgs::msg::TransformStamped & transform_msg)
-{
-  if (points == nullptr) {
-    return;
-  }
-
-  const auto & rotation_msg = transform_msg.transform.rotation;
-  const auto & translation_msg = transform_msg.transform.translation;
-  const tf2::Quaternion rotation(
-    rotation_msg.x,
-    rotation_msg.y,
-    rotation_msg.z,
-    rotation_msg.w);
-  const tf2::Transform transform(
-    rotation,
-    tf2::Vector3(translation_msg.x, translation_msg.y, translation_msg.z));
-
-  for (auto & point : *points) {
-    const tf2::Vector3 transformed = transform * tf2::Vector3(point.x, point.y, point.z);
-    point.x = transformed.x();
-    point.y = transformed.y();
-    point.z = transformed.z();
-  }
-}
-}  // namespace
 
 P2PMoveBase::P2PMoveBase(std::string name): Node(name)
 {
@@ -82,9 +50,21 @@ P2PMoveBase::P2PMoveBase(std::string name): Node(name)
   current_route_result_class_ = "unknown";
   min_replan_interval_sec_ = 3.0;
   runtime_budget_safety_stop_enabled_ = false;
-  local_obstacle_layer_enabled_ = false;
-  local_obstacle_debug_cloud_enabled_ = false;
-  local_obstacle_base_frame_ = "base_link";
+}
+
+bool P2PMoveBase::requiresRecoveryBehaviors()
+{
+  if(!this->has_parameter("recovery_action_name")){
+    this->declare_parameter("recovery_action_name", rclcpp::ParameterValue(""));
+  }
+  if(!this->has_parameter("recovery_behavior_name")){
+    this->declare_parameter("recovery_behavior_name", rclcpp::ParameterValue(""));
+  }
+  std::string action_name;
+  std::string legacy_name;
+  this->get_parameter("recovery_action_name", action_name);
+  this->get_parameter("recovery_behavior_name", legacy_name);
+  return !action_name.empty() || !legacy_name.empty();
 }
 
 rclcpp_action::GoalResponse P2PMoveBase::handle_goal(
@@ -162,11 +142,13 @@ void P2PMoveBase::initial(
   oscillation_watchdog_.setPatience(FSM_->oscillation_patience_);
   blocked_wait_watchdog_.setPatience(FSM_->blocked_wait_patience_);
   
+  const auto cmd_vel_topic = this->declare_parameter<std::string>(
+    "cmd_vel_topic", FSM_->use_twist_stamped_ ? "cmd_vel_stamped" : "cmd_vel");
   if(FSM_->use_twist_stamped_){
-    stamped_cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>("cmd_vel_stamped", 1);
+    stamped_cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::TwistStamped>(cmd_vel_topic, 1);
   }
   else{
-    cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 1);
+    cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::Twist>(cmd_vel_topic, 1);
   }
   
 
@@ -218,9 +200,13 @@ void P2PMoveBase::initial(
     RCLCPP_DEBUG(this->get_logger(), "alignment_controller_name: %s", alignment_controller_name_.c_str());
   }
 
-  this->declare_parameter("recovery_action_name", rclcpp::ParameterValue(""));
+  if(!this->has_parameter("recovery_action_name")){
+    this->declare_parameter("recovery_action_name", rclcpp::ParameterValue(""));
+  }
   this->get_parameter("recovery_action_name", recovery_action_name_);
-  this->declare_parameter("recovery_behavior_name", rclcpp::ParameterValue(""));
+  if(!this->has_parameter("recovery_behavior_name")){
+    this->declare_parameter("recovery_behavior_name", rclcpp::ParameterValue(""));
+  }
   std::string legacy_recovery_action_name;
   this->get_parameter("recovery_behavior_name", legacy_recovery_action_name);
   if(recovery_action_name_.empty()){
@@ -276,8 +262,6 @@ void P2PMoveBase::initial(
   runtime_budget_safety_stop_enabled_ =
     this->get_parameter("runtime_budget_safety_stop_enabled").as_bool();
 
-  initializeLocalObstacleLayer();
-
   //@Create action server
   action_server_p2p_move_base_ = rclcpp_action::create_server<dddmr_sys_core::action::PToPMoveBase>(
     this,
@@ -290,155 +274,6 @@ void P2PMoveBase::initial(
 
   RCLCPP_DEBUG(this->get_logger(), "\033[1;32m---->\033[0m P2P move base launched.");
 
-}
-
-void P2PMoveBase::initializeLocalObstacleLayer()
-{
-  this->declare_parameter("local_obstacle_layer.enabled", rclcpp::ParameterValue(false));
-  const std::string input_cloud_topic = getStringParameter(
-    *this, "local_obstacle_layer.input_cloud_topic", "input_cloud_topic",
-    "lio_sam/cloud_nonground");
-  this->declare_parameter("local_obstacle_layer.status_topic", rclcpp::ParameterValue("local_obstacle_layer/status"));
-  this->declare_parameter("local_obstacle_layer.debug_cloud_topic", rclcpp::ParameterValue("local_obstacle_layer/cloud"));
-  this->declare_parameter("local_obstacle_layer.roi_forward", rclcpp::ParameterValue(6.0));
-  this->declare_parameter("local_obstacle_layer.roi_backward", rclcpp::ParameterValue(1.0));
-  this->declare_parameter("local_obstacle_layer.roi_left", rclcpp::ParameterValue(3.0));
-  this->declare_parameter("local_obstacle_layer.roi_right", rclcpp::ParameterValue(3.0));
-  this->declare_parameter("local_obstacle_layer.min_z", rclcpp::ParameterValue(-0.15));
-  this->declare_parameter("local_obstacle_layer.max_z", rclcpp::ParameterValue(2.0));
-  this->declare_parameter("local_obstacle_layer.voxel_leaf_size", rclcpp::ParameterValue(0.08));
-  this->declare_parameter("local_obstacle_layer.max_snapshot_points", rclcpp::ParameterValue(30000));
-  this->declare_parameter("local_obstacle_layer.max_update_time_ms", rclcpp::ParameterValue(20.0));
-  this->declare_parameter("local_obstacle_layer.stale_timeout_sec", rclcpp::ParameterValue(0.3));
-  this->declare_parameter("local_obstacle_layer.publish_debug_cloud", rclcpp::ParameterValue(false));
-  this->declare_parameter("local_obstacle_layer.footprint_front", rclcpp::ParameterValue(0.50));
-  this->declare_parameter("local_obstacle_layer.footprint_back", rclcpp::ParameterValue(0.38));
-  this->declare_parameter("local_obstacle_layer.footprint_left", rclcpp::ParameterValue(0.32));
-  this->declare_parameter("local_obstacle_layer.footprint_right", rclcpp::ParameterValue(0.32));
-
-  LocalObstacleLayerConfig config;
-  config.roi_forward = this->get_parameter("local_obstacle_layer.roi_forward").as_double();
-  config.roi_backward = this->get_parameter("local_obstacle_layer.roi_backward").as_double();
-  config.roi_left = this->get_parameter("local_obstacle_layer.roi_left").as_double();
-  config.roi_right = this->get_parameter("local_obstacle_layer.roi_right").as_double();
-  config.min_z = this->get_parameter("local_obstacle_layer.min_z").as_double();
-  config.max_z = this->get_parameter("local_obstacle_layer.max_z").as_double();
-  config.voxel_leaf_size = this->get_parameter("local_obstacle_layer.voxel_leaf_size").as_double();
-  config.max_snapshot_points = static_cast<std::size_t>(
-    std::max<int64_t>(1, this->get_parameter("local_obstacle_layer.max_snapshot_points").as_int()));
-  config.max_update_time_ms =
-    this->get_parameter("local_obstacle_layer.max_update_time_ms").as_double();
-  config.stale_timeout_sec = this->get_parameter("local_obstacle_layer.stale_timeout_sec").as_double();
-  config.publish_debug_cloud =
-    this->get_parameter("local_obstacle_layer.publish_debug_cloud").as_bool();
-  config.footprint_front = this->get_parameter("local_obstacle_layer.footprint_front").as_double();
-  config.footprint_back = this->get_parameter("local_obstacle_layer.footprint_back").as_double();
-  config.footprint_left = this->get_parameter("local_obstacle_layer.footprint_left").as_double();
-  config.footprint_right = this->get_parameter("local_obstacle_layer.footprint_right").as_double();
-  local_obstacle_layer_.setConfig(config);
-
-  local_obstacle_layer_enabled_ =
-    this->get_parameter("local_obstacle_layer.enabled").as_bool();
-  local_obstacle_debug_cloud_enabled_ = config.publish_debug_cloud;
-  local_obstacle_base_frame_ = getStringParameter(
-    *this, "local_obstacle_layer.base_frame", "robot_base_frame", "base_link");
-  if (!local_obstacle_layer_enabled_) {
-    RCLCPP_INFO(this->get_logger(), "local_obstacle_layer disabled; diagnostics subscription not created");
-    return;
-  }
-
-  const std::string status_topic =
-    this->get_parameter("local_obstacle_layer.status_topic").as_string();
-  const std::string debug_cloud_topic =
-    this->get_parameter("local_obstacle_layer.debug_cloud_topic").as_string();
-
-  local_obstacle_layer_group_ =
-    this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-  rclcpp::SubscriptionOptions subscription_options;
-  subscription_options.callback_group = local_obstacle_layer_group_;
-  local_obstacle_status_pub_ =
-    this->create_publisher<std_msgs::msg::String>(status_topic, 1);
-  if (local_obstacle_debug_cloud_enabled_) {
-    local_obstacle_debug_cloud_pub_ =
-      this->create_publisher<sensor_msgs::msg::PointCloud2>(debug_cloud_topic, 1);
-  }
-  local_obstacle_cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-    input_cloud_topic,
-    rclcpp::SensorDataQoS(),
-    std::bind(&P2PMoveBase::localObstacleCloudCallback, this, std::placeholders::_1),
-    subscription_options);
-
-  RCLCPP_INFO(
-    this->get_logger(),
-    "local_obstacle_layer enabled: input=%s, base_frame=%s, status=%s, debug_cloud=%s",
-    input_cloud_topic.c_str(),
-    local_obstacle_base_frame_.c_str(),
-    status_topic.c_str(),
-    local_obstacle_debug_cloud_enabled_ ? debug_cloud_topic.c_str() : "disabled");
-}
-
-void P2PMoveBase::localObstacleCloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
-{
-  if (!msg || !local_obstacle_layer_enabled_) {
-    return;
-  }
-
-  std::vector<LocalPoint> points = pointCloud2ToLocalPoints(*msg);
-  const std::string source_frame =
-    msg->header.frame_id.empty() ? local_obstacle_base_frame_ : msg->header.frame_id;
-  if (source_frame != local_obstacle_base_frame_) {
-    try {
-      const auto transform = tf2Buffer_->lookupTransform(
-        local_obstacle_base_frame_,
-        source_frame,
-        msg->header.stamp,
-        rclcpp::Duration::from_seconds(0.05));
-      transformLocalPoints(&points, transform);
-    } catch (const tf2::TransformException & ex) {
-      RCLCPP_WARN_THROTTLE(
-        this->get_logger(), *clock_, 2000,
-        "local_obstacle_layer skipped cloud: transform %s -> %s unavailable: %s",
-        source_frame.c_str(),
-        local_obstacle_base_frame_.c_str(),
-        ex.what());
-      return;
-    }
-  }
-
-  const double now_sec = clock_->now().seconds();
-  const rclcpp::Time cloud_stamp(msg->header.stamp);
-  const double stamp_sec = cloud_stamp.nanoseconds() == 0 ? now_sec : cloud_stamp.seconds();
-  const auto snapshot = local_obstacle_layer_.buildSnapshot(
-    points,
-    stamp_sec,
-    now_sec,
-    local_obstacle_base_frame_);
-
-  {
-    std::lock_guard<std::mutex> lock(local_obstacle_snapshot_mutex_);
-    latest_local_obstacle_snapshot_ = snapshot;
-  }
-
-  if (local_obstacle_status_pub_) {
-    local_obstacle_status_pub_->publish(snapshotToStatusMessage(*snapshot));
-  }
-
-  if (local_obstacle_debug_cloud_enabled_ && local_obstacle_debug_cloud_pub_) {
-    std_msgs::msg::Header debug_header = msg->header;
-    debug_header.frame_id = local_obstacle_base_frame_;
-    local_obstacle_debug_cloud_pub_->publish(snapshotToPointCloud2(*snapshot, debug_header));
-  }
-
-  if (snapshot->perception_stale || snapshot->over_budget) {
-    RCLCPP_WARN_THROTTLE(
-      this->get_logger(), *clock_, 2000,
-      "local_obstacle_layer status: stale=%d, over_budget=%d, raw=%zu, filtered=%zu, update_ms=%.3f",
-      snapshot->perception_stale,
-      snapshot->over_budget,
-      snapshot->raw_points,
-      snapshot->filtered_points,
-      snapshot->update_time_ms);
-  }
 }
 
 void P2PMoveBase::stopExecution()

@@ -31,11 +31,17 @@ struct MppiCudaTrajectoryBatchView
   const MppiCudaTrajectoryPoint * points = nullptr;
   const MppiCudaTrajectoryPoint * probes = nullptr;
   const MppiControl * controls = nullptr;
+  const std::size_t * point_offsets = nullptr;
+  const std::size_t * point_counts = nullptr;
+  const std::size_t * probe_offsets = nullptr;
+  const std::size_t * probe_counts = nullptr;
+  const std::size_t * control_offsets = nullptr;
   std::size_t candidate_count = 0;
   std::size_t point_count = 0;
   std::size_t control_count = 0;
   std::size_t probe_capacity = 0;
   std::size_t probe_stride = 0;
+  bool host_readback_skipped = false;
 };
 
 }  // namespace local_planner

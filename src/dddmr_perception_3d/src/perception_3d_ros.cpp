@@ -147,9 +147,8 @@ void Perception3D_ROS::initial(){
   stacked_perception_ = new StackedPerception(this->get_node_logging_interface());
 
   //@Start to load plugins
-  this->declare_parameter("plugins", rclcpp::PARAMETER_STRING_ARRAY);
-  rclcpp::Parameter plugins = this->get_parameter("plugins");
-  plugins_ = plugins.as_string_array();
+  plugins_ = this->declare_parameter<std::vector<std::string>>(
+    "plugins", std::vector<std::string>{});
   for(auto i=plugins_.begin(); i!=plugins_.end(); i++){
 
     //@ get plugin type
@@ -260,7 +259,7 @@ void Perception3D_ROS::getGlobalPose(geometry_msgs::msg::TransformStamped& gbl_p
   }
   catch (tf2::TransformException& e)
   {
-    RCLCPP_INFO(this->get_logger(), "Failed to get global pose: %s", e.what());
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *clock_, 5000, "Failed to get global pose: %s", e.what());
     return;
   }
 
@@ -282,7 +281,7 @@ void Perception3D_ROS::getGlobalPose(geometry_msgs::msg::PoseStamped& gbl_pose){
   }
   catch (tf2::TransformException& e)
   {
-    RCLCPP_INFO(this->get_logger(), "Failed to get global pose: %s", e.what());
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *clock_, 5000, "Failed to get global pose: %s", e.what());
     return;
   }
 
@@ -308,7 +307,7 @@ void Perception3D_ROS::sensorsUpdateLoop()
       do_clear_finished_at - do_clear_started_at).count();
     const double refresh_ms = std::chrono::duration<double, std::milli>(
       refresh_finished_at - do_clear_finished_at).count();
-    if(clear_ms + refresh_ms > 5.0){
+    if(enable_detail_log_ && clear_ms + refresh_ms > 5.0){
       RCLCPP_INFO_THROTTLE(this->get_logger(), *clock_, 2000,
         "writer-timing sensorsUpdateLoop doClear=%.3fms refreshCache=%.3fms total=%.3fms",
         clear_ms, refresh_ms, clear_ms + refresh_ms);
@@ -337,7 +336,9 @@ void Perception3D_ROS::sensorsUpdateLoop()
   start_t = start.tv_sec + double(start.tv_usec) / 1e6;
   end_t = end.tv_sec + double(end.tv_usec) / 1e6;
   t_diff = end_t - start_t;
-  RCLCPP_INFO(this->get_logger(), "Map update time: %.9f", t_diff);
+  if(enable_detail_log_){
+    RCLCPP_INFO(this->get_logger(), "Map update time: %.9f", t_diff);
+  }
   #endif
 
   // make sure to sleep for the remainder of our cycle time

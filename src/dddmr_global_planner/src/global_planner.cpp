@@ -451,6 +451,7 @@ void GlobalPlanner::initial(const std::shared_ptr<perception_3d::Perception3D_RO
   pub_route_request_stage_ = this->create_publisher<std_msgs::msg::String>(
     "/debug/planner_route_request_stage",
     rclcpp::QoS(rclcpp::KeepLast(20)).reliable());
+  planner_diagnostics_ = std::make_unique<dddmr_sys_core::PlannerDiagnostics>(*this, "original");
   pub_static_graph_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("static_graph", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
   pub_weighted_pc_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("weighted_ground", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
 
@@ -480,12 +481,12 @@ GlobalPlanner::~GlobalPlanner(){
 void GlobalPlanner::checkPerception3DThread(){
   
   if(!perception_3d_ros_){
+    planner_diagnostics_->publish(false, {"waiting_static_map", "perception node is unavailable"});
     return;
   }
 
   //@ Static-only capture. This never evaluates the per-ground fused dGraph or
-  //@ freezes lethal points, so the 500 ms idle timer stays cheap. A full cost
-  //@ export happens only on an actual route request.
+  //@ freezes lethal points, so a steady-state heartbeat stays cheap.
   perception_3d::SceneSnapshotRequest request;
   request.include_evidence = false;
   request.include_legacy_cost = false;
@@ -496,6 +497,9 @@ void GlobalPlanner::checkPerception3DThread(){
   if(!static_snapshot || !static_snapshot->complete() ||
     !static_snapshot->hasLegacyStatic() || !static_snapshot->sourceMap().known)
   {
+    planner_cost_verified_ = false;
+    planner_diagnostics_->publish(false, {"waiting_static_map",
+      static_snapshot ? static_snapshot->detail() : "static scene snapshot is unavailable"});
     RCLCPP_INFO_THROTTLE(
       this->get_logger(), *clock_, 1000,
       "Waiting for one complete immutable static scene");
@@ -504,6 +508,24 @@ void GlobalPlanner::checkPerception3DThread(){
 
   const perception_3d::SourceMapIdentity & new_identity =
     static_snapshot->sourceMap();
+  // Run the action's full check once per static map, or again after a request
+  // reports a cost-scene failure. Freezing the dynamic dGraph on every idle
+  // heartbeat would duplicate the work already done when accepting a goal.
+  std::string cost_detail;
+  if(!planner_cost_verified_ || !planner_verified_source_.SameContent(new_identity)){
+    ScenePipelineContext scene;
+    planner_cost_verified_ = acquirePinnedScene(&scene, &cost_detail);
+    if(planner_cost_verified_){
+      planner_verified_source_ = scene.snapshot()->sourceMap();
+    }
+  }
+  const bool ready = planner_cost_verified_ && planner_verified_source_.SameContent(new_identity);
+  if(ready){
+    planner_diagnostics_->publish(true, {"ready", ""});
+  }else{
+    planner_diagnostics_->publish(false, {"waiting_cost_scene",
+      cost_detail.empty() ? "static scene changed during validation" : cost_detail});
+  }
   const std::shared_ptr<const perception_3d::LegacyStaticView> & new_view =
     static_snapshot->legacyStatic();
 
@@ -846,6 +868,9 @@ bool GlobalPlanner::getStartGoalID(
   //@Compute nearest pc as goal
   //@TODO: add an edge between goal and nearest pc
 
+  if(goal_projection != nullptr){
+    goal_projection->attempted = true;
+  }
   if(!scene.ProjectOnGround(
       pcl_goal, search_radius, &pointIdxRadiusSearch_goal,
       &pointRadiusSquaredDistance_goal))
@@ -891,12 +916,18 @@ bool GlobalPlanner::getStartGoalID(
     }
 
     if(!fallback_search){
+      if(goal_projection != nullptr){
+        goal_projection->fallback = "no ground candidate within projection limits";
+      }
       return false;
     }
   }
 
   goal_id = getClosestIndexFromRadiusSearch(pointIdxRadiusSearch_goal, pointRadiusSquaredDistance_goal);
   if(goal_id >= ground_points.points.size()){
+    if(goal_projection != nullptr){
+      goal_projection->fallback = "projected ground index is invalid";
+    }
     return false;
   }
   if(goal_projection != nullptr){
@@ -932,6 +963,9 @@ bool GlobalPlanner::getStartGoalID(
   double start_fallback_z_after = start.pose.position.z;
   double start_fallback_nearest_distance = std::numeric_limits<double>::quiet_NaN();
 
+  if(start_projection != nullptr){
+    start_projection->attempted = true;
+  }
   if(!scene.ProjectOnGround(
       pcl_start, search_radius, &pointIdxRadiusSearch_start,
       &pointRadiusSquaredDistance_start))
@@ -976,12 +1010,18 @@ bool GlobalPlanner::getStartGoalID(
     }
 
     if(!fallback_search){
+      if(start_projection != nullptr){
+        start_projection->fallback = "no ground candidate within projection limits";
+      }
       return false;
     }
   }
 
   start_id = getClosestIndexFromRadiusSearch(pointIdxRadiusSearch_start, pointRadiusSquaredDistance_start);
   if(start_id >= ground_points.points.size()){
+    if(start_projection != nullptr){
+      start_projection->fallback = "projected ground index is invalid";
+    }
     return false;
   }
   if(start_projection != nullptr){
@@ -1333,7 +1373,8 @@ bool GlobalPlanner::buildFrozenRouteLocked(
   bool * was_canceled,
   std::size_t request_id,
   std::size_t goal_seq,
-  std::string * request_result_class)
+  std::string * request_result_class,
+  dddmr_sys_core::PlannerDiagnosticReason * request_reason)
 {
   if(raw_route == nullptr || frozen_route == nullptr){
     return false;
@@ -1512,6 +1553,20 @@ bool GlobalPlanner::buildFrozenRouteLocked(
     if(request_result_class != nullptr){
       *request_result_class = raw_route_result_class;
     }
+    if(request_reason != nullptr && projection_failed){
+      const bool start_failed = start_projection.attempted && !start_projection.success;
+      const bool goal_failed = goal_projection.attempted && !goal_projection.success;
+      if(start_failed && goal_failed){
+        *request_reason = {"start_goal_projection_failed",
+          "start: " + start_projection.fallback + "; goal: " + goal_projection.fallback};
+      }else if(goal_failed){
+        *request_reason = {"goal_projection_failed", goal_projection.fallback};
+      }else if(start_failed){
+        *request_reason = {"start_projection_failed", start_projection.fallback};
+      }else{
+        request_reason->code = "failed_raw_route";
+      }
+    }
     RCLCPP_WARN(
       this->get_logger(),
       "raw route stage finished, goal_seq=%zu, request_id=%zu, stage=raw_route, backend=%s, success=0, result_class=%s, expansions=%zu, planning_time=%.3f, path_poses=%zu, start_ground_idx=%zu, start_ground_z=%.2f, start_projection_distance=%.3f, start_fallback=%s, goal_ground_idx=%zu, goal_ground_z=%.2f, goal_projection_distance=%.3f, goal_fallback=%s",
@@ -1675,6 +1730,9 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
   ScenePipelineContext scene;
   std::string scene_reason;
   if(!acquirePinnedScene(&scene, &scene_reason)){
+    planner_cost_verified_ = false;
+    planner_diagnostics_->record(request_id, goal_seq, "not_ready",
+      {"waiting_cost_scene", scene_reason}, 0.0);
     RCLCPP_DEBUG_THROTTLE(
       this->get_logger(), *clock_, 1000,
       "Received the request before one complete static/cost scene is ready: %s",
@@ -1689,6 +1747,7 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
   bool planner_canceled = false;
   bool route_validated = false;
   std::string request_result_class = "failed_raw_route";
+  dddmr_sys_core::PlannerDiagnosticReason request_reason;
 
   if(cancel_requested()){
     finish_canceled("planner canceled before route computation started");
@@ -1706,6 +1765,7 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
     frozen_route.poses.clear();
     planner_canceled = false;
     request_result_class = "failed_raw_route";
+    request_reason = {};
     {
       std::unique_lock<std::mutex> lock(protect_kdtree_ground_);
       if(!buildFrozenRouteLocked(
@@ -1718,7 +1778,8 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
            &planner_canceled,
            request_id,
            goal_seq,
-           &request_result_class))
+           &request_result_class,
+           &request_reason))
       {
         frozen_route = raw_route;
       }
@@ -1747,6 +1808,7 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
         result_class.c_str(),
         detail.c_str());
       request_result_class = result_class;
+      request_reason.detail = detail;
       break;
     }
     if(attempt >= kMaxLatestSceneReplans){
@@ -1756,6 +1818,7 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
         result_class.c_str(),
         detail.c_str());
       request_result_class = result_class;
+      request_reason.detail = detail;
       break;
     }
 
@@ -1766,6 +1829,7 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
       std::string reason;
       if(!acquirePinnedScene(&scene, &reason)){
         request_result_class = "scene_latest_rejected";
+        request_reason.detail = reason;
         break;
       }
     }
@@ -1781,6 +1845,8 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
       std::chrono::steady_clock::now() - route_request_started_at).count();
 
   if(planner_canceled || cancel_requested()){
+    planner_diagnostics_->record(request_id, goal_seq, "planner_canceled",
+      {}, route_request_finished_sec);
     publishRouteRequestStageDebug(
       request_id,
       goal_seq,
@@ -1794,6 +1860,8 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
   }
 
   if(!route_validated || raw_route.poses.empty()){
+    planner_diagnostics_->record(request_id, goal_seq, request_result_class,
+      request_reason, route_request_finished_sec);
     publishRouteRequestStageDebug(
       request_id,
       goal_seq,
@@ -1841,6 +1909,8 @@ void GlobalPlanner::makePlan(const std::shared_ptr<rclcpp_action::ServerGoalHand
       request_result_class);
     result->path = frozen_route;
     goal_handle->succeed(result);
+    planner_diagnostics_->record(request_id, goal_seq, "succeeded",
+      {}, route_request_finished_sec, &frozen_route);
   }
   clearCurrentHandleIfMatches(goal_handle);
 }

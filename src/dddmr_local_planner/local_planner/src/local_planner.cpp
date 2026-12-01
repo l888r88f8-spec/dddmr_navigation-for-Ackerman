@@ -29,6 +29,7 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include <local_planner/local_planner.h>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2/utils.hpp>
 
 #include <algorithm>
@@ -89,7 +90,6 @@ Local_Planner::Local_Planner(const std::string& name): Node(name)
   last_prune_used_cache_ = false;
   cached_local_pruned_path_valid_ = false;
   controller_backend_ = "legacy_rollout";
-  rpp_critic_trajectory_generator_name_ = "ackermann_simple";
   mppi_last_command_ = MppiControl{0.05, 0.0};
   rpp_nominal_linear_speed_ = 1.0;
   rpp_min_linear_speed_ = 0.15;
@@ -107,8 +107,21 @@ Local_Planner::Local_Planner(const std::string& name): Node(name)
   rpp_wheelbase_ = 0.550;
   rpp_max_steer_ = 0.3270520925102273;
   rpp_max_angular_velocity_ = 1.2;
+  rpp_collision_check_enabled_ = true;
+  rpp_collision_search_radius_ = 2.5;
+  rpp_collision_margin_distance_ = 0.15;
+  rpp_collision_trajectory_point_step_ = 1;
   mppi_use_perception_blocked_preemption_ = false;
   allow_offroute_anchor_recovery_ = false;
+}
+
+bool Local_Planner::requiresLocalPerception(){
+  if(!this->has_parameter("controller_backend")){
+    declare_parameter("controller_backend", rclcpp::ParameterValue("legacy_rollout"));
+  }
+  std::string backend = "legacy_rollout";
+  this->get_parameter("controller_backend", backend);
+  return normalizeControllerBackend(backend) != "mppi";
 }
 
 void Local_Planner::initial(
@@ -234,7 +247,9 @@ void Local_Planner::initial(
   this->get_parameter("controller_frequency", controller_frequency_);
   RCLCPP_DEBUG(this->get_logger(), "controller_frequency: %.2f", controller_frequency_);
 
-  declare_parameter("controller_backend", rclcpp::ParameterValue("legacy_rollout"));
+  if(!this->has_parameter("controller_backend")){
+    declare_parameter("controller_backend", rclcpp::ParameterValue("legacy_rollout"));
+  }
   this->get_parameter("controller_backend", controller_backend_);
   controller_backend_ = normalizeControllerBackend(controller_backend_);
   if(controller_backend_ != "legacy_rollout" &&
@@ -250,35 +265,32 @@ void Local_Planner::initial(
   RCLCPP_DEBUG(this->get_logger(), "controller_backend: %s", controller_backend_.c_str());
 
   declare_parameter(
-    mppiEnvironmentBackendParameterName(),
-    rclcpp::ParameterValue("legacy_points"));
+    "regulated_pure_pursuit.collision_check.enabled",
+    rclcpp::ParameterValue(true));
   this->get_parameter(
-    mppiEnvironmentBackendParameterName(), mppi_environment_backend_name_);
-  if(!parseMppiEnvironmentBackend(
-      mppi_environment_backend_name_, &mppi_environment_backend_))
-  {
-    RCLCPP_ERROR(
-      this->get_logger().get_child(name_),
-      "invalid %s '%s'; exact accepted values are 'legacy_points', 'local_map' and 'tilted_plane_2d'",
-      mppiEnvironmentBackendParameterName(),
-      mppi_environment_backend_name_.c_str());
-    mppi_local_map_init_error_ =
-      "invalid " + std::string(mppiEnvironmentBackendParameterName()) + " '" +
-      mppi_environment_backend_name_ + "'";
-    mppi_environment_backend_ = MppiEnvironmentBackend::kLegacyPoints;
-  }
-  RCLCPP_DEBUG(
-    this->get_logger(),
-    "%s: %s",
-    mppiEnvironmentBackendParameterName(),
-    toString(mppi_environment_backend_));
-
+    "regulated_pure_pursuit.collision_check.enabled",
+    rpp_collision_check_enabled_);
   declare_parameter(
-    "regulated_pure_pursuit.critic_trajectory_generator_name",
-    rclcpp::ParameterValue("ackermann_simple"));
+    "regulated_pure_pursuit.collision_check.search_radius",
+    rclcpp::ParameterValue(2.5));
   this->get_parameter(
-    "regulated_pure_pursuit.critic_trajectory_generator_name",
-    rpp_critic_trajectory_generator_name_);
+    "regulated_pure_pursuit.collision_check.search_radius",
+    rpp_collision_search_radius_);
+  rpp_collision_search_radius_ = std::max(0.1, rpp_collision_search_radius_);
+  declare_parameter(
+    "regulated_pure_pursuit.collision_check.collision_margin_distance",
+    rclcpp::ParameterValue(0.15));
+  this->get_parameter(
+    "regulated_pure_pursuit.collision_check.collision_margin_distance",
+    rpp_collision_margin_distance_);
+  rpp_collision_margin_distance_ = std::max(0.0, rpp_collision_margin_distance_);
+  declare_parameter(
+    "regulated_pure_pursuit.collision_check.trajectory_point_step",
+    rclcpp::ParameterValue(1));
+  this->get_parameter(
+    "regulated_pure_pursuit.collision_check.trajectory_point_step",
+    rpp_collision_trajectory_point_step_);
+  rpp_collision_trajectory_point_step_ = std::max(1, rpp_collision_trajectory_point_step_);
   declare_parameter(
     "regulated_pure_pursuit.nominal_linear_speed",
     rclcpp::ParameterValue(1.0));
@@ -378,8 +390,11 @@ void Local_Planner::initial(
   if(controller_backend_ == "regulated_pure_pursuit"){
     RCLCPP_DEBUG(
       this->get_logger(),
-      "regulated_pure_pursuit.critic_trajectory_generator_name: %s",
-      rpp_critic_trajectory_generator_name_.c_str());
+      "regulated_pure_pursuit.collision_check: enabled=%d, search_radius=%.2f, margin=%.2f, step=%d",
+      rpp_collision_check_enabled_ ? 1 : 0,
+      rpp_collision_search_radius_,
+      rpp_collision_margin_distance_,
+      rpp_collision_trajectory_point_step_);
     RCLCPP_DEBUG(
       this->get_logger(),
       "regulated_pure_pursuit.nominal_linear_speed: %.2f",
@@ -464,6 +479,12 @@ void Local_Planner::initial(
   declare_parameter("mppi.vx_max", rclcpp::ParameterValue(0.8));
   declare_parameter("mppi.reverse_recovery_enabled", rclcpp::ParameterValue(false));
   declare_parameter("mppi.reverse_max_speed", rclcpp::ParameterValue(0.15));
+  declare_parameter("mppi.reverse_bypass_max_speed", rclcpp::ParameterValue(0.70));
+  declare_parameter("mppi.reverse_early_handoff_enabled", rclcpp::ParameterValue(true));
+  declare_parameter("mppi.reverse_early_handoff_min_forward_travel", rclcpp::ParameterValue(0.30));
+  declare_parameter("mppi.reverse_early_handoff_cycles", rclcpp::ParameterValue(3));
+  declare_parameter("mppi.reverse_revalidate_near_distance", rclcpp::ParameterValue(2.0));
+  declare_parameter("mppi.reverse_far_invalid_cycles", rclcpp::ParameterValue(3));
   declare_parameter("mppi.reverse_episode_distance", rclcpp::ParameterValue(0.5));
   declare_parameter("mppi.wz_max", rclcpp::ParameterValue(1.2));
   declare_parameter("mppi.ax_min", rclcpp::ParameterValue(-0.8));
@@ -491,7 +512,7 @@ void Local_Planner::initial(
   // front of the footprint is still seen by the point-cloud probe band.
   declare_parameter("mppi.lateral_probe_longitudinal_offset", rclcpp::ParameterValue(0.7));
   declare_parameter("mppi.lateral_probe_longitudinal_step", rclcpp::ParameterValue(0.35));
-  declare_parameter("mppi.debug_blocked_diagnostics", rclcpp::ParameterValue(true));
+  declare_parameter("mppi.debug_blocked_diagnostics", rclcpp::ParameterValue(false));
   declare_parameter("mppi.debug_blocked_diagnostics_period", rclcpp::ParameterValue(0.1));
   declare_parameter("mppi.critics", rclcpp::ParameterValue(mppi_critic_config.critics));
 
@@ -551,6 +572,18 @@ void Local_Planner::initial(
     this->get_parameter("mppi.reverse_recovery_enabled").as_bool();
   mppi_config.reverse_max_speed =
     this->get_parameter("mppi.reverse_max_speed").as_double();
+  mppi_config.reverse_bypass_max_speed =
+    this->get_parameter("mppi.reverse_bypass_max_speed").as_double();
+  mppi_config.reverse_early_handoff_enabled =
+    this->get_parameter("mppi.reverse_early_handoff_enabled").as_bool();
+  mppi_config.reverse_early_handoff_min_forward_travel =
+    std::max(0.0, this->get_parameter("mppi.reverse_early_handoff_min_forward_travel").as_double());
+  mppi_config.reverse_early_handoff_cycles = static_cast<std::size_t>(
+    std::max<int64_t>(1, this->get_parameter("mppi.reverse_early_handoff_cycles").as_int()));
+  mppi_config.reverse_revalidate_near_distance =
+    std::max(0.0, this->get_parameter("mppi.reverse_revalidate_near_distance").as_double());
+  mppi_config.reverse_far_invalid_cycles = static_cast<std::size_t>(
+    std::max<int64_t>(1, this->get_parameter("mppi.reverse_far_invalid_cycles").as_int()));
   mppi_config.reverse_episode_distance =
     this->get_parameter("mppi.reverse_episode_distance").as_double();
   RCLCPP_INFO(this->get_logger().get_child(name_),
@@ -576,6 +609,15 @@ void Local_Planner::initial(
       "mppi.compute_backend must be exactly 'cpu' or 'cuda', got '" +
       compute_backend_value + "'");
   }
+  mppi_environment_backend_error_.clear();
+  if(mppi_config.compute_backend == MppiComputeBackend::Cuda){
+    mppi_environment_backend_ = MppiEnvironmentBackend::kGpuLocalGrid;
+    mppi_environment_backend_name_ = "gpu_local_grid";
+  }
+  else{
+    mppi_environment_backend_ = MppiEnvironmentBackend::kTiltedPlane2D;
+    mppi_environment_backend_name_ = "tilted_plane_2d";
+  }
   mppi_use_perception_blocked_preemption_ =
     this->get_parameter("mppi.use_perception_blocked_preemption").as_bool();
   mppi_bypass_geometry_enabled_ =
@@ -598,6 +640,132 @@ void Local_Planner::initial(
     this->get_parameter("mppi.debug_blocked_diagnostics").as_bool();
   mppi_debug_blocked_diagnostics_period_ =
     std::max(0.0, this->get_parameter("mppi.debug_blocked_diagnostics_period").as_double());
+
+  auto declare_or_get_double = [&](const std::string & param_name, const double default_value) {
+    if(!this->has_parameter(param_name)){
+      this->declare_parameter(param_name, rclcpp::ParameterValue(default_value));
+    }
+    return this->get_parameter(param_name).as_double();
+  };
+  auto declare_or_get_string = [&](const std::string & param_name, const std::string & default_value) {
+    if(!this->has_parameter(param_name)){
+      this->declare_parameter(param_name, rclcpp::ParameterValue(default_value));
+    }
+    return this->get_parameter(param_name).as_string();
+  };
+
+  sensor_frame_ = declare_or_get_string("sensor_frame", "hesai_lidar");
+  // Declared so /local_planner/get_parameters serves all four perception-window
+  // fields queried by web_control (together with perception_window_size,
+  // min_obstacle_height, and marking_height).
+  const std::string configured_robot_frame =
+    declare_or_get_string("robot_base_frame", "base_link");
+  const std::string configured_global_frame =
+    declare_or_get_string("global_frame", "map");
+  const std::string shared_input_cloud_topic =
+    declare_or_get_string("input_cloud_topic", "/lio_sam/localization/current_lidar");
+  const std::string shared_preprocessed_topic =
+    declare_or_get_string("preprocessed_cloud_topic", "/local_grid/obstacle_cloud");
+  mppi_obstacle_cloud_topic_ = shared_preprocessed_topic.empty() ?
+    std::string("/local_grid/obstacle_cloud") : shared_preprocessed_topic;
+  mppi_ground_cloud_topic_ = "/local_grid/ground_cloud";
+  const double expected_sensor_time =
+    std::max(0.05, declare_or_get_double("expected_sensor_time", 0.8));
+  const double perception_window_size =
+    std::max(0.5, declare_or_get_double("perception_window_size", 10.0));
+  const double configured_min_z =
+    declare_or_get_double("min_obstacle_height", kMppiPlanarMinObstacleZ);
+  const double configured_max_z =
+    declare_or_get_double("marking_height", kMppiPlanarMaxObstacleZ);
+  if(std::isfinite(configured_min_z) && std::isfinite(configured_max_z) &&
+     configured_min_z <= configured_max_z)
+  {
+    planar_min_obstacle_z_ = configured_min_z;
+    planar_max_obstacle_z_ = configured_max_z;
+  }
+  else{
+    RCLCPP_WARN(
+      this->get_logger().get_child(name_),
+      "invalid min_obstacle_height=%.3f / marking_height=%.3f; falling back to [%.2f, %.2f]",
+      configured_min_z, configured_max_z, kMppiPlanarMinObstacleZ, kMppiPlanarMaxObstacleZ);
+    planar_min_obstacle_z_ = kMppiPlanarMinObstacleZ;
+    planar_max_obstacle_z_ = kMppiPlanarMaxObstacleZ;
+  }
+
+  mppi_gpu_local_grid_config_.shadow_enabled =
+    get_bool_param("mppi.gpu_local_grid.shadow_enabled", false);
+  const std::string configured_gpu_cloud_topic =
+    declare_or_get_string("mppi.gpu_local_grid.cloud_topic", shared_input_cloud_topic);
+  mppi_gpu_local_grid_config_.cloud_topic = configured_gpu_cloud_topic.empty() ?
+    shared_input_cloud_topic : configured_gpu_cloud_topic;
+  mppi_gpu_local_grid_config_.cloud_qos =
+    declare_or_get_string("mppi.gpu_local_grid.cloud_qos", "sensor_data");
+  mppi_gpu_local_grid_config_.max_stamp_age_sec =
+    std::max(0.05, get_double_param("mppi.gpu_local_grid.max_stamp_age_sec", expected_sensor_time));
+  mppi_gpu_local_grid_config_.sensor_height_fallback =
+    get_double_param("mppi.gpu_local_grid.sensor_height_fallback", 0.40);
+  mppi_gpu_local_grid_config_.publish_debug_clouds =
+    get_bool_param("mppi.gpu_local_grid.publish_debug_clouds", true);
+  mppi_gpu_local_grid_config_.status_log_period_sec =
+    std::max(0.0, get_double_param("mppi.gpu_local_grid.status_log_period_sec", 0.0));
+  mppi_gpu_local_grid_config_.grid.voxel_size =
+    std::max(0.02, get_double_param("mppi.gpu_local_grid.voxel_size", 0.10));
+  mppi_gpu_local_grid_config_.grid.max_range =
+    std::max(0.5, get_double_param("mppi.gpu_local_grid.max_range", perception_window_size));
+  mppi_gpu_local_grid_config_.grid.planar_min_z =
+    get_double_param("mppi.gpu_local_grid.planar_min_z", planar_min_obstacle_z_);
+  mppi_gpu_local_grid_config_.grid.planar_max_z =
+    get_double_param("mppi.gpu_local_grid.planar_max_z", planar_max_obstacle_z_);
+
+  int default_window_xy = 160;
+  int default_window_z = 40;
+  deriveDefaultGpuLocalGridWindow(
+    mppi_gpu_local_grid_config_.grid.max_range,
+    mppi_gpu_local_grid_config_.grid.voxel_size,
+    mppi_gpu_local_grid_config_.grid.planar_min_z,
+    mppi_gpu_local_grid_config_.grid.planar_max_z,
+    default_window_xy,
+    default_window_z);
+
+  mppi_gpu_local_grid_config_.grid.window_x =
+    std::max(10, get_int_param("mppi.gpu_local_grid.window_x", default_window_xy));
+  mppi_gpu_local_grid_config_.grid.window_y =
+    std::max(10, get_int_param("mppi.gpu_local_grid.window_y", default_window_xy));
+  mppi_gpu_local_grid_config_.grid.window_z =
+    std::max(8, get_int_param("mppi.gpu_local_grid.window_z", default_window_z));
+  mppi_gpu_local_grid_config_.grid.blind_zone_radius =
+    std::max(0.0, get_double_param("mppi.gpu_local_grid.blind_zone_radius", 2.0));
+  mppi_gpu_local_grid_config_.grid.visible_ttl =
+    std::max(0.0, get_double_param("mppi.gpu_local_grid.visible_ttl", 0.8));
+  mppi_gpu_local_grid_config_.grid.blind_ttl =
+    std::max(0.0, get_double_param("mppi.gpu_local_grid.blind_ttl", 3.5));
+  mppi_gpu_local_grid_config_.grid.base_contact_height =
+    get_double_param("mppi.gpu_local_grid.base_contact_height", 0.22);
+  mppi_gpu_local_grid_config_.grid.max_ground_slope_deg =
+    get_double_param("mppi.gpu_local_grid.max_ground_slope_deg", 38.0);
+  mppi_gpu_local_grid_config_.grid.obstacle_min_height =
+    get_double_param("mppi.gpu_local_grid.obstacle_min_height", 0.15);
+  mppi_gpu_local_grid_config_.grid.obstacle_max_height =
+    get_double_param("mppi.gpu_local_grid.obstacle_max_height", 1.50);
+  mppi_gpu_local_grid_config_.grid.min_obstacle_neighbors =
+    std::max(0, get_int_param("mppi.gpu_local_grid.min_obstacle_neighbors", 1));
+  mppi_gpu_local_grid_config_.grid.polar_num_sectors = std::clamp(
+    get_int_param("mppi.gpu_local_grid.polar_num_sectors", 180), 16, 1440);
+  mppi_gpu_local_grid_config_.grid.polar_bin_size =
+    std::max(0.02, get_double_param("mppi.gpu_local_grid.polar_bin_size", 0.10));
+  mppi_gpu_local_grid_config_.grid.planar_cell_size =
+    mppi_gpu_local_grid_config_.grid.voxel_size;
+  mppi_gpu_local_grid_config_.grid.planar_cells_x =
+    mppi_gpu_local_grid_config_.grid.window_x;
+  mppi_gpu_local_grid_config_.grid.planar_cells_y =
+    mppi_gpu_local_grid_config_.grid.window_y;
+  mppi_gpu_local_grid_config_.obstacle_cloud_topic = mppi_obstacle_cloud_topic_;
+  mppi_gpu_local_grid_config_.ground_cloud_topic = mppi_ground_cloud_topic_;
+  mppi_cpu_cloud_topic_ = shared_input_cloud_topic;
+  mppi_cpu_cloud_qos_ = mppi_gpu_local_grid_config_.cloud_qos;
+  mppi_cpu_cloud_max_age_sec_ = expected_sensor_time;
+  mppi_cpu_cloud_max_range_ = perception_window_size;
+
   mppi_config.shift_control_sequence =
     std::fabs(mppi_config.controller_period - mppi_config.model_dt) < 1e-6;
   mppi_controller_.setConfig(mppi_config);
@@ -747,87 +915,104 @@ void Local_Planner::initial(
   mpc_critics_ros_ = mpc_critics;
   trajectory_generators_ros_ = trajectory_generators;
 
-  robot_frame_ = perception_3d_ros_->getGlobalUtils()->getRobotFrame();
-  global_frame_ = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+  robot_frame_ = perception_3d_ros_ ?
+    perception_3d_ros_->getGlobalUtils()->getRobotFrame() : configured_robot_frame;
+  global_frame_ = perception_3d_ros_ ?
+    perception_3d_ros_->getGlobalUtils()->getGblFrame() : configured_global_frame;
   parseCuboid(); //after robot_frame is got
 
-  // The local-map environment backend is strictly opt-in. Construct the
-  // adapter only for controller_backend=mppi plus
-  // mppi.environment_backend=local_map, and fail closed if the map or measured
-  // vehicle geometry is invalid. Never fall back to the legacy point cloud.
-  if(isMppiLocalMapBackendSelected() && mppi_local_map_init_error_.empty()){
-    const auto load_status = dddmr_local_map::ros::loadAdapterConfig(
-      *this, "local_map.", &mppi_local_map_config_);
-    if(!load_status.ok){
-      mppi_local_map_init_error_ =
-        "invalid local_map parameters: " + load_status.error;
-    }
-    else{
-      const auto adapter_status =
-        dddmr_local_map::ros::validateAdapterConfig(mppi_local_map_config_);
-      const auto geometry_status = mppi_local_map_config_.geometry.validate();
-      if(!adapter_status.ok){
-        mppi_local_map_init_error_ =
-          "invalid local_map adapter configuration: " + adapter_status.error;
-      }
-      else if(!mppi_local_map_config_.geometry_status.ok ||
-              !geometry_status.ok)
-      {
-        mppi_local_map_init_error_ =
-          "local_map backend requires validated vehicle geometry: " +
-          (mppi_local_map_config_.geometry_status.ok ?
-            geometry_status.error : mppi_local_map_config_.geometry_status.error);
-      }
-      else{
-        try{
-          mppi_local_map_adapter_ =
-            std::make_unique<dddmr_local_map::ros::LocalMapRosAdapter>(
-              *this, *tf2Buffer_, mppi_local_map_config_);
-        }
-        catch(const std::exception & exception){
-          mppi_local_map_init_error_ =
-            std::string("failed to start local_map adapter: ") + exception.what();
-        }
-      }
-    }
-    if(!mppi_local_map_init_error_.empty()){
-      RCLCPP_ERROR(
-        this->get_logger().get_child(name_),
-        "MPPI local-map backend unavailable, commands will be stopped: %s",
-        mppi_local_map_init_error_.c_str());
-    }
-    else{
-      RCLCPP_INFO(
-        this->get_logger().get_child(name_),
-        "MPPI local-map backend enabled: cloud=%s map_frame=%s base_frame=%s sensor_frame=%s",
-        mppi_local_map_config_.cloud_topic.c_str(),
-        mppi_local_map_config_.map_frame.c_str(),
-        mppi_local_map_config_.base_frame.c_str(),
-        mppi_local_map_config_.sensor_frame.c_str());
-    }
-  }
-  
-  // The tilted-plane 2-D environment is strictly opt-in and needs only the
+  // The tilted-plane and GPU local-grid 2-D environments need a valid
   // configured body envelope. A broken envelope must fail the mode at startup:
   // scoring with a degenerate 2-D body would silently certify every candidate.
-  if(isMppiTiltedPlaneBackendSelected()){
+  if(isMppiTiltedPlaneBackendSelected() || isMppiGpuLocalGridBackendSelected()){
     std::string envelope_error;
     if(!validateMppiPlanarBodyEnvelope(robot_cuboid_vertices_, &envelope_error)){
-      mppi_tilted_plane_init_error_ =
-        "invalid tilted_plane_2d body envelope: " + envelope_error;
+      const std::string msg =
+        "invalid planar body envelope: " + envelope_error;
+      if(isMppiTiltedPlaneBackendSelected()){
+        mppi_tilted_plane_init_error_ = msg;
+      }
+      if(isMppiGpuLocalGridBackendSelected()){
+        mppi_gpu_local_grid_init_error_ = msg;
+      }
     }
-    if(!mppi_tilted_plane_init_error_.empty()){
-      RCLCPP_ERROR(
-        this->get_logger().get_child(name_),
-        "MPPI tilted-plane backend unavailable, commands will be stopped: %s",
-        mppi_tilted_plane_init_error_.c_str());
+    if(isMppiTiltedPlaneBackendSelected()){
+      if(!mppi_tilted_plane_init_error_.empty()){
+        RCLCPP_ERROR(
+          this->get_logger().get_child(name_),
+          "MPPI tilted-plane backend unavailable, commands will be stopped: %s",
+          mppi_tilted_plane_init_error_.c_str());
+      }
+      else{
+        RCLCPP_INFO(
+          this->get_logger().get_child(name_),
+          "MPPI tilted-plane 2D backend enabled: obstacle band z=[%.2f, %.2f] m in the frozen base_link plane, compute_backend=%s",
+          planar_min_obstacle_z_, planar_max_obstacle_z_,
+          toString(mppi_controller_.config().compute_backend));
+      }
+    }
+  }
+  if(controller_backend_ == "mppi" && isMppiGpuLocalGridBackendSelected())
+  {
+    mppi_gpu_local_grid_config_.map_frame = global_frame_;
+    mppi_gpu_local_grid_config_.base_frame = robot_frame_;
+    mppi_gpu_local_grid_config_.sensor_frame = sensor_frame_;
+    mppi_gpu_local_grid_shadow_ = std::make_unique<MppiGpuLocalGridRosAdapter>(
+      *this, *tf2Buffer_, mppi_gpu_local_grid_config_);
+    std::string grid_err;
+    if(mppi_gpu_local_grid_shadow_->initialized(&grid_err)){
+      if(isMppiGpuLocalGridBackendSelected()){
+        if(!mppi_gpu_local_grid_init_error_.empty()){
+          RCLCPP_ERROR(
+            this->get_logger().get_child(name_),
+            "MPPI gpu_local_grid backend unavailable, commands will be stopped: %s",
+            mppi_gpu_local_grid_init_error_.c_str());
+        }
+        else{
+          RCLCPP_INFO(
+            this->get_logger().get_child(name_),
+            "MPPI gpu_local_grid backend ACTIVE (control-driving): topic=%s qos=%s voxel=%.2f m window=%dx%dx%d max_slope=%.1f deg obs_min_h=%.2f m publish_debug=%d",
+            mppi_gpu_local_grid_config_.cloud_topic.c_str(),
+            mppi_gpu_local_grid_config_.cloud_qos.c_str(),
+            mppi_gpu_local_grid_config_.grid.voxel_size,
+            mppi_gpu_local_grid_config_.grid.window_x,
+            mppi_gpu_local_grid_config_.grid.window_y,
+            mppi_gpu_local_grid_config_.grid.window_z,
+            mppi_gpu_local_grid_config_.grid.max_ground_slope_deg,
+            mppi_gpu_local_grid_config_.grid.obstacle_min_height,
+            mppi_gpu_local_grid_config_.publish_debug_clouds ? 1 : 0);
+        }
+      }
+      else{
+        RCLCPP_INFO(
+          this->get_logger().get_child(name_),
+          "MPPI GPU local grid shadow enabled (diagnostic only): topic=%s qos=%s voxel=%.2f m window=%dx%dx%d max_slope=%.1f deg obs_min_h=%.2f m publish_debug=%d",
+          mppi_gpu_local_grid_config_.cloud_topic.c_str(),
+          mppi_gpu_local_grid_config_.cloud_qos.c_str(),
+          mppi_gpu_local_grid_config_.grid.voxel_size,
+          mppi_gpu_local_grid_config_.grid.window_x,
+          mppi_gpu_local_grid_config_.grid.window_y,
+          mppi_gpu_local_grid_config_.grid.window_z,
+          mppi_gpu_local_grid_config_.grid.max_ground_slope_deg,
+          mppi_gpu_local_grid_config_.grid.obstacle_min_height,
+          mppi_gpu_local_grid_config_.publish_debug_clouds ? 1 : 0);
+      }
     }
     else{
-      RCLCPP_INFO(
-        this->get_logger().get_child(name_),
-        "MPPI tilted-plane 2D backend enabled: obstacle band z=[%.2f, %.2f] m in the frozen base_link plane, compute_backend=%s",
-        kMppiPlanarMinObstacleZ, kMppiPlanarMaxObstacleZ,
-        toString(mppi_controller_.config().compute_backend));
+      if(isMppiGpuLocalGridBackendSelected()){
+        mppi_gpu_local_grid_init_error_ =
+          "GPU local grid adapter failed to initialize: " + grid_err;
+        RCLCPP_ERROR(
+          this->get_logger().get_child(name_),
+          "MPPI gpu_local_grid backend unavailable, commands will be stopped: %s",
+          mppi_gpu_local_grid_init_error_.c_str());
+      }
+      else{
+        RCLCPP_WARN(
+          this->get_logger().get_child(name_),
+          "MPPI GPU local grid shadow failed to initialize (control unaffected): %s",
+          grid_err.c_str());
+      }
     }
   }
 
@@ -877,17 +1062,50 @@ void Local_Planner::initial(
       odom_topic_, rclcpp::QoS(rclcpp::KeepLast(1)).durability_volatile().best_effort(),
       std::bind(&Local_Planner::cbOdom, this, std::placeholders::_1), sub_options);
   }
+
+  if(controller_backend_ == "mppi" && isMppiTiltedPlaneBackendSelected()){
+    mppi_cpu_cloud_callback_group_ =
+      this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions cpu_cloud_sub_options;
+    cpu_cloud_sub_options.callback_group = mppi_cpu_cloud_callback_group_;
+    const rclcpp::QoS cloud_qos =
+      (mppi_cpu_cloud_qos_ == "reliable" || mppi_cpu_cloud_qos_ == "Reliable") ?
+      rclcpp::QoS(rclcpp::KeepLast(5)).reliable().durability_volatile() :
+      rclcpp::SensorDataQoS();
+    mppi_cpu_cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+      mppi_cpu_cloud_topic_, cloud_qos,
+      std::bind(&Local_Planner::cbMppiCpuCloud, this, std::placeholders::_1),
+      cpu_cloud_sub_options);
+    pub_mppi_cpu_obstacle_cloud_ =
+      this->create_publisher<sensor_msgs::msg::PointCloud2>(
+      mppi_obstacle_cloud_topic_, 2);
+    pub_mppi_cpu_ground_cloud_ =
+      this->create_publisher<sensor_msgs::msg::PointCloud2>(
+      mppi_ground_cloud_topic_, 2);
+    RCLCPP_INFO(
+      this->get_logger().get_child(name_),
+      "MPPI CPU mode ACTIVE (tilted_plane_2d): in=%s out=%s qos=%s window=%.1f m obs_h=[%.2f, %.2f] m",
+      mppi_cpu_cloud_topic_.c_str(),
+      mppi_obstacle_cloud_topic_.c_str(),
+      mppi_cpu_cloud_qos_.c_str(),
+      mppi_cpu_cloud_max_range_,
+      mppi_gpu_local_grid_config_.grid.obstacle_min_height,
+      mppi_gpu_local_grid_config_.grid.obstacle_max_height);
+  }
   
   //@Initial pcl ptr
 }
 
 Local_Planner::~Local_Planner(){
 
+  mppi_cpu_cloud_sub_.reset();
+  pub_mppi_cpu_obstacle_cloud_.reset();
+  pub_mppi_cpu_ground_cloud_.reset();
+  mppi_gpu_local_grid_shadow_.reset();
   perception_3d_ros_.reset();
   mpc_critics_ros_.reset();
   trajectory_generators_ros_.reset();
   trajectories_.reset();
-  mppi_local_map_adapter_.reset();
   tf2Buffer_.reset();
 
 }
@@ -933,17 +1151,239 @@ void Local_Planner::publishAggregatedCloud(){
 
 }
 
-bool Local_Planner::isMppiLocalMapBackendSelected() const
-{
-  return controller_backend_ == "mppi" &&
-         mppi_environment_backend_ == MppiEnvironmentBackend::kLocalMap &&
-         mppi_local_map_init_error_.empty();
-}
-
 bool Local_Planner::isMppiTiltedPlaneBackendSelected() const
 {
   return controller_backend_ == "mppi" &&
          mppi_environment_backend_ == MppiEnvironmentBackend::kTiltedPlane2D;
+}
+
+bool Local_Planner::isMppiGpuLocalGridBackendSelected() const
+{
+  return controller_backend_ == "mppi" &&
+         mppi_environment_backend_ == MppiEnvironmentBackend::kGpuLocalGrid;
+}
+
+void Local_Planner::populateMppiPlanarPathOccupancy(
+  local_planner::MppiPlanarScene * scene) const
+{
+  if(scene == nullptr || scene->grid.point_count == 0){
+    return;
+  }
+  const double collision_margin =
+    mppi_critic_manager_.config().obstacles.collision_margin_distance;
+  auto & counts = scene->path_query_counts;
+  for(auto & point : scene->path){
+    const auto query = queryMppiPlanarObstacleGrid(
+      scene->grid, scene->body, point.x, point.y, point.yaw, collision_margin);
+    counts.collision_cell_checks += query.collision_cell_checks;
+    counts.collision_point_checks += query.collision_point_checks;
+    counts.clearance_cell_checks += query.clearance_cell_checks;
+    counts.clearance_point_checks += query.clearance_point_checks;
+    point.obstacle_free = query.evaluated && !query.in_collision &&
+      (!std::isfinite(query.clearance) || query.clearance >= collision_margin);
+    if(!point.obstacle_free){
+      ++scene->blocked_path_points;
+    }
+  }
+}
+
+void Local_Planner::cbMppiCpuCloud(
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
+{
+  if(!msg || msg->header.frame_id.empty() || !tf2Buffer_ || !clock_){
+    return;
+  }
+
+  const auto now = clock_->now();
+  const bool has_stamp = msg->header.stamp.sec != 0 || msg->header.stamp.nanosec != 0;
+  if(has_stamp){
+    const rclcpp::Time msg_stamp(msg->header.stamp, now.get_clock_type());
+    const double age = now.seconds() - msg_stamp.seconds();
+    if(!std::isfinite(age) || age > mppi_cpu_cloud_max_age_sec_ || age < -0.25){
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger().get_child(name_), *clock_, 5000,
+        "MPPI CPU cloud dropped stale/future scan (age=%.2f s)", age);
+      return;
+    }
+  }
+
+  const auto to_isometry = [](const geometry_msgs::msg::TransformStamped & tf, Eigen::Isometry3d & out) {
+    const auto & qmsg = tf.transform.rotation;
+    const auto & tmsg = tf.transform.translation;
+    const Eigen::Quaterniond q(qmsg.w, qmsg.x, qmsg.y, qmsg.z);
+    if(!q.coeffs().allFinite() || q.norm() < 1e-9 ||
+       !std::isfinite(tmsg.x) || !std::isfinite(tmsg.y) || !std::isfinite(tmsg.z))
+    {
+      return false;
+    }
+    out = Eigen::Isometry3d::Identity();
+    out.linear() = q.normalized().toRotationMatrix();
+    out.translation() = Eigen::Vector3d(tmsg.x, tmsg.y, tmsg.z);
+    return true;
+  };
+
+  const auto lookup_tf = [&](const std::string & target_frame,
+                             const std::string & source_frame,
+                             Eigen::Isometry3d & out) -> bool {
+    if(target_frame == source_frame){
+      out = Eigen::Isometry3d::Identity();
+      return true;
+    }
+    if(has_stamp){
+      try{
+        const rclcpp::Time msg_stamp(msg->header.stamp, now.get_clock_type());
+        const auto tf = tf2Buffer_->lookupTransform(
+          target_frame, source_frame, msg_stamp, tf2::durationFromSec(0.0));
+        if(to_isometry(tf, out)){
+          return true;
+        }
+      }
+      catch(const tf2::TransformException &){
+      }
+    }
+    try{
+      const auto tf = tf2Buffer_->lookupTransform(
+        target_frame, source_frame, tf2::TimePointZero);
+      return to_isometry(tf, out);
+    }
+    catch(const tf2::TransformException & ex){
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger().get_child(name_), *clock_, 5000,
+        "MPPI CPU cloud waiting for TF (%s<-%s): %s",
+        target_frame.c_str(), source_frame.c_str(), ex.what());
+      return false;
+    }
+  };
+
+  Eigen::Isometry3d map_from_base = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d map_from_cloud = Eigen::Isometry3d::Identity();
+  if(!lookup_tf(global_frame_, robot_frame_, map_from_base) ||
+     !lookup_tf(global_frame_, msg->header.frame_id, map_from_cloud))
+  {
+    return;
+  }
+
+  const Eigen::Isometry3d base_from_map = map_from_base.inverse();
+  const auto & grid_cfg = mppi_gpu_local_grid_config_.grid;
+  const double max_range = std::max(0.5, grid_cfg.max_range);
+  const double bin_size = std::max(0.02, grid_cfg.polar_bin_size);
+  const int num_sectors = std::max(1, grid_cfg.polar_num_sectors);
+  const int num_bins = std::max(1, static_cast<int>(std::ceil(max_range / bin_size)));
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> min_z_grid(static_cast<std::size_t>(num_sectors * num_bins), inf);
+  std::vector<double> ground_z_grid(
+    static_cast<std::size_t>(num_sectors * num_bins),
+    -grid_cfg.base_contact_height);
+  struct PolarCandidatePoint
+  {
+    pcl::PointXYZI map_pt;
+    int cell;
+    double z;
+  };
+  const std::size_t total_points = static_cast<std::size_t>(msg->width) * msg->height;
+  std::vector<PolarCandidatePoint> candidates;
+  candidates.reserve(total_points);
+  constexpr double kTwoPi = 2.0 * M_PI;
+  try{
+    sensor_msgs::PointCloud2ConstIterator<float> iter_x(*msg, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> iter_y(*msg, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> iter_z(*msg, "z");
+    for(; iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z){
+      const float x = *iter_x;
+      const float y = *iter_y;
+      const float z = *iter_z;
+      if(!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)){
+        continue;
+      }
+      const Eigen::Vector3d p_map = map_from_cloud * Eigen::Vector3d(x, y, z);
+      const Eigen::Vector3d p_base = base_from_map * p_map;
+      const double r = std::hypot(p_base.x(), p_base.y());
+      if(r > max_range || p_base.z() < planar_min_obstacle_z_ || p_base.z() > planar_max_obstacle_z_){
+        continue;
+      }
+      int s = static_cast<int>(std::floor((std::atan2(p_base.y(), p_base.x()) + M_PI) / kTwoPi * num_sectors));
+      s = std::clamp(s, 0, num_sectors - 1);
+      int b = static_cast<int>(std::floor(r / bin_size));
+      b = std::clamp(b, 0, num_bins - 1);
+      const int cell = s * num_bins + b;
+      min_z_grid[cell] = std::min(min_z_grid[cell], p_base.z());
+      pcl::PointXYZI map_pt;
+      map_pt.x = static_cast<float>(p_map.x());
+      map_pt.y = static_cast<float>(p_map.y());
+      map_pt.z = static_cast<float>(p_map.z());
+      map_pt.intensity = 1.0f;
+      candidates.push_back(PolarCandidatePoint{map_pt, cell, p_base.z()});
+    }
+  }
+  catch(const std::runtime_error & ex){
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger().get_child(name_), *clock_, 5000,
+      "MPPI CPU cloud missing xyz fields: %s", ex.what());
+    return;
+  }
+
+  const double max_slope = std::tan(grid_cfg.max_ground_slope_deg * M_PI / 180.0);
+  for(int s = 0; s < num_sectors; ++s){
+    double prev_z = -grid_cfg.base_contact_height;
+    double prev_r = 0.0;
+    for(int b = 0; b < num_bins; ++b){
+      const int cell = s * num_bins + b;
+      const double bin_z = min_z_grid[cell];
+      const double r_mid = (static_cast<double>(b) + 0.5) * bin_size;
+      if(std::isfinite(bin_z) &&
+         std::fabs(bin_z - prev_z) <= max_slope * std::max(0.0, r_mid - prev_r) + 0.08)
+      {
+        prev_z = bin_z;
+        prev_r = r_mid;
+      }
+      ground_z_grid[cell] = prev_z;
+    }
+  }
+
+  const bool want_obs =
+    pub_mppi_cpu_obstacle_cloud_ && pub_mppi_cpu_obstacle_cloud_->get_subscription_count() > 0;
+  const bool want_gnd =
+    mppi_gpu_local_grid_config_.publish_debug_clouds &&
+    pub_mppi_cpu_ground_cloud_ && pub_mppi_cpu_ground_cloud_->get_subscription_count() > 0;
+  auto filtered_obstacles = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
+  filtered_obstacles->reserve(candidates.size());
+  pcl::PointCloud<pcl::PointXYZI> filtered_ground;
+  if(want_gnd){
+    filtered_ground.reserve(candidates.size());
+  }
+  for(const auto & item : candidates){
+    const double h = item.z - ground_z_grid[item.cell];
+    if(h >= grid_cfg.obstacle_min_height && h <= grid_cfg.obstacle_max_height){
+      filtered_obstacles->push_back(item.map_pt);
+    }
+    else if(want_gnd && h < grid_cfg.obstacle_min_height){
+      filtered_ground.push_back(item.map_pt);
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mppi_cpu_cloud_mutex_);
+    mppi_cpu_cloud_ = filtered_obstacles;
+    mppi_cpu_cloud_stamp_sec_ = now.seconds();
+    mppi_cpu_cloud_received_ = true;
+  }
+
+  const builtin_interfaces::msg::Time publish_stamp =
+    has_stamp ? msg->header.stamp : builtin_interfaces::msg::Time(now);
+  if(want_obs){
+    sensor_msgs::msg::PointCloud2 out_msg;
+    pcl::toROSMsg(*filtered_obstacles, out_msg);
+    out_msg.header.frame_id = global_frame_;
+    out_msg.header.stamp = publish_stamp;
+    pub_mppi_cpu_obstacle_cloud_->publish(out_msg);
+  }
+  if(want_gnd){
+    sensor_msgs::msg::PointCloud2 gnd_msg;
+    pcl::toROSMsg(filtered_ground, gnd_msg);
+    gnd_msg.header.frame_id = global_frame_;
+    gnd_msg.header.stamp = publish_stamp;
+    pub_mppi_cpu_ground_cloud_->publish(gnd_msg);
+  }
 }
 
 bool Local_Planner::composeMppiTiltedPlaneScene(
@@ -961,7 +1401,35 @@ bool Local_Planner::composeMppiTiltedPlaneScene(
     return false;
   }
   *scene = MppiPlanarScene{};
-  if(!context.aggregate_observation){
+
+  pcl::PointCloud<pcl::PointXYZI>::ConstPtr cpu_cloud;
+  const bool use_direct_cpu_cloud = (mppi_cpu_cloud_sub_ != nullptr);
+  if(use_direct_cpu_cloud){
+    double stamp_sec = 0.0;
+    bool received = false;
+    {
+      std::lock_guard<std::mutex> lock(mppi_cpu_cloud_mutex_);
+      cpu_cloud = mppi_cpu_cloud_;
+      stamp_sec = mppi_cpu_cloud_stamp_sec_;
+      received = mppi_cpu_cloud_received_;
+    }
+    if(!received || !cpu_cloud){
+      if(reason != nullptr){
+        *reason = "CPU planar cloud has not been received yet";
+      }
+      return false;
+    }
+    if(clock_){
+      const double age = clock_->now().seconds() - stamp_sec;
+      if(!std::isfinite(age) || age > mppi_cpu_cloud_max_age_sec_ || age < -0.25){
+        if(reason != nullptr){
+          *reason = "CPU planar cloud is stale";
+        }
+        return false;
+      }
+    }
+  }
+  else if(!context.aggregate_observation){
     // prepareControllerContext already mapped a missing/stale perception
     // snapshot onto its own state; reaching here means the bundle is unusable.
     if(reason != nullptr){
@@ -999,16 +1467,36 @@ bool Local_Planner::composeMppiTiltedPlaneScene(
     return false;
   }
 
-  if(!buildMppiTiltedPlaneScene(
-      *context.aggregate_observation,
-      prune_plan_.poses,
-      robot_cuboid_vertices_,
-      frame,
-      MppiPlanarObstacleGridConfig{},
-      scene,
-      reason))
-  {
-    return false;
+  MppiPlanarObstacleGridConfig planar_grid_config;
+  if(use_direct_cpu_cloud){
+    planar_grid_config.min_obstacle_z = -1e6;
+    planar_grid_config.max_obstacle_z = 1e6;
+    if(!buildMppiTiltedPlaneScene(
+        *cpu_cloud,
+        prune_plan_.poses,
+        robot_cuboid_vertices_,
+        frame,
+        planar_grid_config,
+        scene,
+        reason))
+    {
+      return false;
+    }
+  }
+  else{
+    planar_grid_config.min_obstacle_z = planar_min_obstacle_z_;
+    planar_grid_config.max_obstacle_z = planar_max_obstacle_z_;
+    if(!buildMppiTiltedPlaneScene(
+        *context.aggregate_observation,
+        prune_plan_.poses,
+        robot_cuboid_vertices_,
+        frame,
+        planar_grid_config,
+        scene,
+        reason))
+    {
+      return false;
+    }
   }
   if(mppi_controller_.config().compute_backend == MppiComputeBackend::Cuda){
     const auto started = std::chrono::steady_clock::now();
@@ -1017,28 +1505,94 @@ bool Local_Planner::composeMppiTiltedPlaneScene(
     scene->distance_field_build_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - started).count();
   }
-  if(scene->grid.point_count > 0){
-    const double collision_margin =
-      mppi_critic_manager_.config().obstacles.collision_margin_distance;
-    auto & counts = scene->path_query_counts;
-    for(auto & point : scene->path){
-      const auto query = queryMppiPlanarObstacleGrid(
-        scene->grid, scene->body, point.x, point.y, point.yaw, collision_margin);
-      counts.collision_cell_checks += query.collision_cell_checks;
-      counts.collision_point_checks += query.collision_point_checks;
-      counts.clearance_cell_checks += query.clearance_cell_checks;
-      counts.clearance_point_checks += query.clearance_point_checks;
-      point.obstacle_free = query.evaluated && !query.in_collision &&
-        (!std::isfinite(query.clearance) || query.clearance >= collision_margin);
-      if(!point.obstacle_free){
-        ++scene->blocked_path_points;
-      }
-    }
-  }
+  populateMppiPlanarPathOccupancy(scene);
   // A fresh identity per successfully composed cycle. The CUDA planar upload
   // cache keys on this, so an attitude-only change still refreshes the device
   // grid while repeated scoring/retries within one cycle reuse it.
   scene->identity = ++mppi_tilted_plane_scene_sequence_;
+  return true;
+}
+
+bool Local_Planner::composeMppiGpuLocalGridScene(
+  MppiPlanarScene * scene,
+  std::string * reason) const
+{
+  if(reason != nullptr){
+    reason->clear();
+  }
+  if(scene == nullptr){
+    if(reason != nullptr){
+      *reason = "gpu_local_grid scene output is null";
+    }
+    return false;
+  }
+  *scene = MppiPlanarScene{};
+  if(!mppi_gpu_local_grid_shadow_){
+    if(reason != nullptr){
+      *reason = "gpu_local_grid adapter is not created";
+    }
+    return false;
+  }
+
+  MppiCudaObstacles * cuda_obs_ptr = nullptr;
+  if(mppi_controller_.config().compute_backend == MppiComputeBackend::Cuda){
+    if(!mppi_cuda_obstacles_){
+      mppi_cuda_obstacles_ = makeMppiCudaObstacles();
+    }
+    std::string cuda_reason;
+    if(!mppi_cuda_obstacles_ || !mppi_cuda_obstacles_->available(&cuda_reason)){
+      if(reason != nullptr){
+        *reason = "CUDA obstacle backend unavailable: " +
+          (cuda_reason.empty() ? std::string("unknown reason") : cuda_reason);
+      }
+      return false;
+    }
+    cuda_obs_ptr = mppi_cuda_obstacles_.get();
+  }
+
+  MppiGpuLocalGridPlanarSnapshot snapshot;
+  std::string snap_error;
+  const double now_sec = clock_ ? clock_->now().seconds() : 0.0;
+  if(!mppi_gpu_local_grid_shadow_->acquirePlanarSnapshot(
+      cuda_obs_ptr, mppi_cuda_gpu_grid_sequence_, now_sec, snapshot, snap_error))
+  {
+    if(reason != nullptr){
+      *reason = snap_error.empty() ?
+        std::string("failed to acquire gpu_local_grid snapshot") : snap_error;
+    }
+    return false;
+  }
+
+  const auto frame = makeMppiPlanarFrame(snapshot.map_from_base);
+  if(!frame.valid){
+    if(reason != nullptr){
+      *reason = "gpu_local_grid frozen transform is not a finite rigid transform";
+    }
+    return false;
+  }
+  if(!validateMppiPlanarBodyEnvelope(robot_cuboid_vertices_, reason)){
+    return false;
+  }
+
+  if(!buildMppiTiltedPlaneSceneFromGrid(
+      std::move(snapshot.host_grid),
+      snapshot.active_obstacle_voxels,
+      prune_plan_.poses,
+      robot_cuboid_vertices_,
+      frame,
+      scene,
+      reason))
+  {
+    return false;
+  }
+  populateMppiPlanarPathOccupancy(scene);
+  scene->distance_field_build_ms = 0.0;
+  scene->identity = ++mppi_tilted_plane_scene_sequence_;
+  scene->device_scene_prebound = (cuda_obs_ptr != nullptr);
+  if(cuda_obs_ptr != nullptr){
+    mppi_cuda_planar_scene_identity_ = scene->identity;
+    mppi_cuda_gpu_grid_sequence_ = snapshot.sequence;
+  }
   return true;
 }
 
@@ -1141,17 +1695,77 @@ dddmr_sys_core::PlannerState Local_Planner::prepareControllerContext(
     return dddmr_sys_core::TF_FAIL;
   }
 
+  const bool mppi_direct_cloud_backend =
+    isMppiGpuLocalGridBackendSelected() || isMppiTiltedPlaneBackendSelected();
+
   if(!stacked_perception || !perception_shared_data){
-    RCLCPP_ERROR(
-      this->get_logger().get_child(name_),
-      "local planner trigger: state=PERCEPTION_MALFUNCTION, action=stop_wait, reason=perception_shared_data_unavailable, route_version=%zu, goal_seq=%zu, source=%s",
-      route_version_,
-      goal_seq_,
-      route_source_label_.c_str());
-    return dddmr_sys_core::PERCEPTION_MALFUNCTION;
+    if(!mppi_direct_cloud_backend){
+      RCLCPP_ERROR(
+        this->get_logger().get_child(name_),
+        "local planner trigger: state=PERCEPTION_MALFUNCTION, action=stop_wait, reason=perception_shared_data_unavailable, route_version=%zu, goal_seq=%zu, source=%s",
+        route_version_,
+        goal_seq_,
+        route_source_label_.c_str());
+      return dddmr_sys_core::PERCEPTION_MALFUNCTION;
+    }
+    control_loop_time_ = clock_->now();
+    const bool have_usable_prune_plan = prunePlan(forward_prune_, backward_prune_);
+    context->aggregate_observation = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
+    context->current_allowed_max_linear_speed = -1.0;
+
+    if((clock_->now()-trans_gbl2b_.header.stamp).seconds() > 2.0){
+      RCLCPP_ERROR(
+        this->get_logger().get_child(name_),
+        "local planner trigger: state=TF_FAIL, action=stop_wait, reason=tf_out_of_date, route_version=%zu, goal_seq=%zu, source=%s, tf_age=%.2f",
+        route_version_,
+        goal_seq_,
+        route_source_label_.c_str(),
+        (clock_->now()-trans_gbl2b_.header.stamp).seconds());
+      return dddmr_sys_core::TF_FAIL;
+    }
+
+    if(!have_usable_prune_plan){
+      const bool deviation_timeout =
+        (clock_->now() - last_valid_prune_plan_).seconds() >= prune_plane_timeout_;
+      const bool deviation_distance =
+        last_robot_to_route_distance_ > causal_prune_max_lateral_distance_;
+      const bool deviation_confirmed =
+        consecutive_prune_failure_cycles_ > max_prune_failure_cycles_ &&
+        deviation_timeout &&
+        deviation_distance;
+
+      if(deviation_confirmed){
+        RCLCPP_WARN(
+          this->get_logger().get_child(name_),
+          "local planner trigger: state=PRUNE_PLAN_FAIL, action=route_replan, reason=route_deviation_confirmed, route_version=%zu, goal_seq=%zu, source=%s, local_route_progress_index=%zu, failure_cycles=%zu, robot_to_route_distance=%.2f, tolerance=%.2f",
+          route_version_,
+          goal_seq_,
+          route_source_label_.c_str(),
+          local_route_progress_index_,
+          consecutive_prune_failure_cycles_,
+          last_robot_to_route_distance_,
+          causal_prune_max_lateral_distance_);
+        return dddmr_sys_core::PRUNE_PLAN_FAIL;
+      }
+
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger().get_child(name_), *clock_, 2000,
+        "local planner trigger: state=ALL_TRAJECTORIES_FAIL, action=stop_wait, reason=transient_prune_failure, route_version=%zu, goal_seq=%zu, source=%s, local_route_progress_index=%zu, failure_cycles=%zu, robot_to_route_distance=%.2f",
+        route_version_,
+        goal_seq_,
+        route_source_label_.c_str(),
+        local_route_progress_index_,
+        consecutive_prune_failure_cycles_,
+        last_robot_to_route_distance_);
+      return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
+    }
+
+    return dddmr_sys_core::TRAJECTORY_FOUND;
   }
 
-  if(!isMppiLocalMapBackendSelected() && !stacked_perception->isSensorOK()){
+  if(!mppi_direct_cloud_backend &&
+     !stacked_perception->isSensorOK())
+  {
     RCLCPP_ERROR(
       this->get_logger().get_child(name_),
       "local planner trigger: state=PERCEPTION_MALFUNCTION, action=stop_wait, reason=perception_sensor_not_ok, route_version=%zu, goal_seq=%zu, source=%s",
@@ -1160,10 +1774,12 @@ dddmr_sys_core::PlannerState Local_Planner::prepareControllerContext(
       route_source_label_.c_str());
     return dddmr_sys_core::PERCEPTION_MALFUNCTION;
   }
-  if(isMppiLocalMapBackendSelected() && !stacked_perception->isSensorOK()){
+  if(mppi_direct_cloud_backend &&
+     !stacked_perception->isSensorOK())
+  {
     RCLCPP_DEBUG_THROTTLE(
       this->get_logger().get_child(name_), *clock_, 2000,
-      "MPPI local-map backend bypasses the legacy nonground sensor-health gate; map bundle health is checked per cycle");
+      "MPPI direct cloud backend bypasses the legacy nonground sensor-health gate; scene freshness is checked per cycle");
   }
 
   control_loop_time_ = clock_->now();
@@ -1173,7 +1789,9 @@ dddmr_sys_core::PlannerState Local_Planner::prepareControllerContext(
     std::unique_lock<perception_3d::StackedPerception::mutex_t> pct_lock(*(stacked_perception->getMutex()));
     const bool aggregate_observation_stale =
       perception_shared_data->aggregate_observation_stale_;
-    if(!isMppiLocalMapBackendSelected() && aggregate_observation_stale){
+    if(!mppi_direct_cloud_backend &&
+       aggregate_observation_stale)
+    {
       RCLCPP_ERROR(
         this->get_logger().get_child(name_),
         "local planner trigger: state=PERCEPTION_MALFUNCTION, action=stop_wait, reason=perception_cache_stale, route_version=%zu, goal_seq=%zu, source=%s",
@@ -1388,33 +2006,6 @@ pcl::PointCloud<pcl::PointXYZ> Local_Planner::transformCuboidVertices(
 pcl::PointCloud<pcl::PointXYZ> Local_Planner::transformRobotCuboid(
   const geometry_msgs::msg::PoseStamped & pose) const
 {
-  // The local-map backend scores the configured rigid-body AABB
-  // (geometry.body_min/body_max), not the legacy visualization cuboid. Render
-  // the same 8 corners in the same order so a pose shows the exact envelope
-  // that terrain/model collision used. Legacy and tilted-plane modes keep
-  // their configured cuboid.* vertices untouched.
-  if(isMppiLocalMapBackendSelected()){
-    const auto & min = mppi_local_map_config_.geometry.body_min;
-    const auto & max = mppi_local_map_config_.geometry.body_max;
-    const auto corner = [](double x, double y, double z){
-      pcl::PointXYZ point;
-      point.x = x;
-      point.y = y;
-      point.z = z;
-      return point;
-    };
-    // blb, brb, blt, flb, brt, frt, flt, frb (front=+x, left=+y, top=+z).
-    const std::vector<pcl::PointXYZ> vertices = {
-      corner(min.x(), max.y(), min.z()),
-      corner(min.x(), min.y(), min.z()),
-      corner(min.x(), max.y(), max.z()),
-      corner(max.x(), max.y(), min.z()),
-      corner(min.x(), min.y(), max.z()),
-      corner(max.x(), min.y(), max.z()),
-      corner(max.x(), max.y(), max.z()),
-      corner(max.x(), min.y(), min.z())};
-    return transformCuboidVertices(pose, vertices);
-  }
   return transformCuboidVertices(pose, robot_cuboid_vertices_);
 }
 
@@ -1485,6 +2076,129 @@ base_trajectory::Trajectory Local_Planner::buildPredictedTrajectory(
   }
 
   return trajectory;
+}
+
+bool Local_Planner::isRppTrajectoryInCollision(
+  const base_trajectory::Trajectory & trajectory,
+  const pcl::PointCloud<pcl::PointXYZI>::Ptr & observation,
+  const pcl::KdTreeFLANN<pcl::PointXYZI>::Ptr & observation_kdtree) const
+{
+  if(!rpp_collision_check_enabled_ || !observation || observation->empty()){
+    return false;
+  }
+
+  const unsigned int points_size = trajectory.getPointsSize();
+  if(points_size == 0){
+    return false;
+  }
+
+  const unsigned int step =
+    static_cast<unsigned int>(std::max(1, rpp_collision_trajectory_point_step_));
+  std::vector<unsigned int> check_indices;
+  check_indices.reserve(points_size / step + 2);
+  for(unsigned int i = 0; i < points_size; i += step){
+    check_indices.push_back(i);
+  }
+  if(check_indices.back() != points_size - 1){
+    check_indices.push_back(points_size - 1);
+  }
+
+  std::vector<int> kdtree_indices;
+  std::vector<float> kdtree_sq_dists;
+  const double margin = std::max(0.0, rpp_collision_margin_distance_);
+
+  for(const unsigned int idx : check_indices){
+    const pcl::PointCloud<pcl::PointXYZ> cuboid = trajectory.getCuboid(idx);
+    if(cuboid.points.size() < 4){
+      continue;
+    }
+
+    pcl::PointXYZ cuboid_center(0.0f, 0.0f, 0.0f);
+    for(const auto & pt : cuboid.points){
+      cuboid_center.x += pt.x;
+      cuboid_center.y += pt.y;
+      cuboid_center.z += pt.z;
+    }
+    const float inv_n = 1.0f / static_cast<float>(cuboid.points.size());
+    cuboid_center.x *= inv_n;
+    cuboid_center.y *= inv_n;
+    cuboid_center.z *= inv_n;
+
+    // collision_model_order places blb=0, brb=1, blt=2, flb=3.
+    double dx_x = static_cast<double>(cuboid.points[3].x) - static_cast<double>(cuboid.points[0].x);
+    double dx_y = static_cast<double>(cuboid.points[3].y) - static_cast<double>(cuboid.points[0].y);
+    double dx_z = static_cast<double>(cuboid.points[3].z) - static_cast<double>(cuboid.points[0].z);
+
+    double dy_x = static_cast<double>(cuboid.points[1].x) - static_cast<double>(cuboid.points[0].x);
+    double dy_y = static_cast<double>(cuboid.points[1].y) - static_cast<double>(cuboid.points[0].y);
+    double dy_z = static_cast<double>(cuboid.points[1].z) - static_cast<double>(cuboid.points[0].z);
+
+    double dz_x = static_cast<double>(cuboid.points[2].x) - static_cast<double>(cuboid.points[0].x);
+    double dz_y = static_cast<double>(cuboid.points[2].y) - static_cast<double>(cuboid.points[0].y);
+    double dz_z = static_cast<double>(cuboid.points[2].z) - static_cast<double>(cuboid.points[0].z);
+
+    const double len_x = std::sqrt(dx_x * dx_x + dx_y * dx_y + dx_z * dx_z);
+    const double len_y = std::sqrt(dy_x * dy_x + dy_y * dy_y + dy_z * dy_z);
+    const double len_z = std::sqrt(dz_x * dz_x + dz_y * dz_y + dz_z * dz_z);
+    if(len_x < 1e-6 || len_y < 1e-6 || len_z < 1e-6){
+      continue;
+    }
+
+    dx_x /= len_x; dx_y /= len_x; dx_z /= len_x;
+    dy_x /= len_y; dy_y /= len_y; dy_z /= len_y;
+    dz_x /= len_z; dz_y /= len_z; dz_z /= len_z;
+
+    const double check_half_x = 0.5 * len_x + margin;
+    const double check_half_y = 0.5 * len_y + margin;
+    const double check_half_z = 0.5 * len_z;
+
+    const double bounding_radius = std::sqrt(
+      check_half_x * check_half_x +
+      check_half_y * check_half_y +
+      check_half_z * check_half_z) + 0.05;
+    const double query_radius = std::max(rpp_collision_search_radius_, bounding_radius);
+
+    auto point_collides = [&](const pcl::PointXYZI & pt) -> bool {
+      if(!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)){
+        return false;
+      }
+      const double dpx = static_cast<double>(pt.x) - static_cast<double>(cuboid_center.x);
+      const double dpy = static_cast<double>(pt.y) - static_cast<double>(cuboid_center.y);
+      const double dpz = static_cast<double>(pt.z) - static_cast<double>(cuboid_center.z);
+      const double x_val = std::fabs(dpx * dx_x + dpy * dx_y + dpz * dx_z);
+      const double y_val = std::fabs(dpx * dy_x + dpy * dy_y + dpz * dy_z);
+      const double z_val = std::fabs(dpx * dz_x + dpy * dz_y + dpz * dz_z);
+      return x_val <= check_half_x && y_val <= check_half_y && z_val <= check_half_z;
+    };
+
+    if(observation_kdtree){
+      pcl::PointXYZI query_center;
+      query_center.x = cuboid_center.x;
+      query_center.y = cuboid_center.y;
+      query_center.z = cuboid_center.z;
+      query_center.intensity = 0.0f;
+      kdtree_indices.clear();
+      kdtree_sq_dists.clear();
+      observation_kdtree->radiusSearch(
+        query_center, query_radius, kdtree_indices, kdtree_sq_dists);
+      for(const int pt_idx : kdtree_indices){
+        if(pt_idx >= 0 && static_cast<std::size_t>(pt_idx) < observation->points.size() &&
+           point_collides(observation->points[static_cast<std::size_t>(pt_idx)]))
+        {
+          return true;
+        }
+      }
+    }
+    else{
+      for(const auto & pt : observation->points){
+        if(point_collides(pt)){
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }
 
 base_trajectory::Trajectory Local_Planner::buildPredictedTrajectoryFromMppiControls(
@@ -1792,13 +2506,17 @@ MppiCriticData Local_Planner::buildMppiCriticData(
   const std::vector<MppiCandidate> & candidates,
   const MppiObstacleSnapshot & obstacle_snapshot,
   const MppiPlanarScene * planar_scene,
-  MppiCudaTrajectoryBatchView * device_batch) const
+  MppiCudaTrajectoryBatchView * device_batch,
+  const bool skip_host_readback) const
 {
   MppiCriticData data;
   const bool planar = planar_scene != nullptr && planar_scene->frame.valid;
   const bool cuda =
     mppi_controller_.config().compute_backend == MppiComputeBackend::Cuda;
-  data.trajectories.reserve(candidates.size());
+  const bool skip_readback = skip_host_readback && cuda && planar && device_batch != nullptr;
+  if(!skip_readback){
+    data.trajectories.reserve(candidates.size());
+  }
   if(cuda){
     if(!mppi_cuda_obstacles_){
       mppi_cuda_obstacles_ = makeMppiCudaObstacles();
@@ -1820,6 +2538,7 @@ MppiCriticData Local_Planner::buildMppiCriticData(
     obstacle_config.evaluation_step = controller_config.evaluation_step;
     obstacle_config.evaluation_max_points = controller_config.evaluation_max_points;
     obstacle_config.check_every_obstacle_point = false;
+    obstacle_config.skip_host_readback = skip_readback;
 
     if(planar){
       // Upload the 2-D grid once per composed scene. The monotonic scene
@@ -1828,8 +2547,9 @@ MppiCriticData Local_Planner::buildMppiCriticData(
       // and retries within the same cycle reuse the device copy. An
       // unassigned identity (0) is never cached.
       const bool scene_cached =
-        planar_scene->identity != 0 &&
-        mppi_cuda_planar_scene_identity_ == planar_scene->identity;
+        planar_scene->device_scene_prebound ||
+        (planar_scene->identity != 0 &&
+         mppi_cuda_planar_scene_identity_ == planar_scene->identity);
       if(!scene_cached){
         std::string upload_error;
         if(!mppi_cuda_obstacles_->uploadPlanar(
@@ -1853,20 +2573,22 @@ MppiCriticData Local_Planner::buildMppiCriticData(
           (rollout_error.empty() ? std::string("unknown error") :
            rollout_error));
       }
-      if(trajectories.size() != candidates.size()){
-        throw MppiCudaScoringError(
-          "CUDA planar obstacle rollout returned " +
-          std::to_string(trajectories.size()) + " trajectories for " +
-          std::to_string(candidates.size()) + " candidates");
-      }
-      for(auto & trajectory : trajectories){
-        for(const auto & point : trajectory.points){
-          data.obstacle_collision_node_checks += point.collision_node_checks;
-          data.obstacle_collision_point_checks += point.collision_point_checks;
-          data.obstacle_clearance_node_checks += point.clearance_node_checks;
-          data.obstacle_clearance_point_checks += point.clearance_point_checks;
+      if(!skip_readback){
+        if(trajectories.size() != candidates.size()){
+          throw MppiCudaScoringError(
+            "CUDA planar obstacle rollout returned " +
+            std::to_string(trajectories.size()) + " trajectories for " +
+            std::to_string(candidates.size()) + " candidates");
         }
-        data.trajectories.push_back(std::move(trajectory));
+        for(auto & trajectory : trajectories){
+          for(const auto & point : trajectory.points){
+            data.obstacle_collision_node_checks += point.collision_node_checks;
+            data.obstacle_collision_point_checks += point.collision_point_checks;
+            data.obstacle_clearance_node_checks += point.clearance_node_checks;
+            data.obstacle_clearance_point_checks += point.clearance_point_checks;
+          }
+          data.trajectories.push_back(std::move(trajectory));
+        }
       }
     }
     else{
@@ -2062,12 +2784,17 @@ MppiResult Local_Planner::computeMppiDirectedRetreat(
   if(mppi_retreat_route_version_ != route_version_ ||
      mppi_retreat_goal_seq_ != goal_seq_)
   {
-    if(mppi_directed_retreat_.active()){
-      mppi_directed_retreat_.invalidate();
-    }
+    const bool goal_changed = mppi_retreat_goal_seq_ != goal_seq_;
     mppi_retreat_route_version_ = route_version_;
     mppi_retreat_goal_seq_ = goal_seq_;
     mppi_retreat_anchor_valid_ = false;
+    if(goal_changed){
+      mppi_directed_retreat_.reset();
+      return MppiResult{};
+    }
+    if(mppi_directed_retreat_.active()){
+      mppi_directed_retreat_.invalidate();
+    }
   }
 
   if(planar_scene != nullptr && planar_scene->frame.valid){
@@ -2138,7 +2865,7 @@ MppiResult Local_Planner::computeMppiDirectedRetreat(
       // No retained route or search owns the next cycle: re-anchor then.
       mppi_retreat_anchor_valid_ = false;
     }
-    RCLCPP_WARN_THROTTLE(
+    RCLCPP_DEBUG_THROTTLE(
       this->get_logger().get_child(name_), *clock_, 2000,
       "MPPI directed retreat: backend=%s, frame=map_anchored, reason=%s, active=%d, reverse=%d, direction=%d, route_points=%zu, validation_calls=%zu, cycle_ms=%.2f, search_restarts=%zu, expansions=%zu, routes_selected=%zu, cmd_vx=%.3f, cmd_wz=%.3f; tilted_plane_2d checks the retained route in the current plane",
       mppi_environment_backend_name_.c_str(), mppi_directed_retreat_.reason().c_str(),
@@ -2163,7 +2890,7 @@ MppiResult Local_Planner::computeMppiDirectedRetreat(
     pose, measured, path, mppi_controller_.config(), runtime_speed_limit, validator,
     environment_id);
   result.reverse_recovery_active = mppi_directed_retreat_.active();
-  RCLCPP_WARN_THROTTLE(
+  RCLCPP_DEBUG_THROTTLE(
     this->get_logger().get_child(name_), *clock_, 2000,
     "MPPI directed retreat: backend=%s, reason=%s, active=%d, reverse=%d, direction=%d, route_points=%zu, validation_calls=%zu, cycle_ms=%.2f, search_restarts=%zu, expansions=%zu, routes_selected=%zu, cmd_vx=%.3f, cmd_wz=%.3f%s",
     mppi_environment_backend_name_.c_str(), mppi_directed_retreat_.reason().c_str(),
@@ -2177,15 +2904,6 @@ MppiResult Local_Planner::computeMppiDirectedRetreat(
     mppi_environment_backend_ == MppiEnvironmentBackend::kLegacyPoints ?
       "; legacy validates supplied obstacle points only; unseen space is not certified free" : "");
   return result;
-}
-
-void Local_Planner::resetMppiLocalMapSequenceOnFailure(
-  const MppiControl & measured_speed)
-{
-  // A failure only resets the MPPI warm start. The directed route and measured
-  // travel telemetry survive ordinary stop/retry cycles.
-  mppi_controller_.resetControlSequence(measured_speed);
-  mppi_last_command_ = measured_speed;
 }
 
 void Local_Planner::updateMppiMeasuredTravelFromOdom(
@@ -2223,467 +2941,6 @@ void Local_Planner::updateMppiMeasuredTravelFromOdom(
   // nominal control-period's worth of synthetic travel.
   mppi_controller_.noteMeasuredReverseTravel(increment.reverse_distance);
   mppi_controller_.noteMeasuredForwardTravel(increment.forward_distance);
-}
-
-MppiLocalMapRolloutResult Local_Planner::buildMppiLocalMapRollout(
-  const MppiLocalMapCycle & cycle,
-  const std::vector<MppiControl> & controls) const
-{
-  MppiLocalMapRolloutInput input;
-  input.controls = controls;
-  input.dt = mppi_controller_.config().model_dt;
-  input.initial_pose_planner = cycle.initial_pose_planner;
-  return rolloutMppiLocalMap(cycle.context, input);
-}
-
-bool Local_Planner::acquireMppiLocalMapCycle(
-  MppiLocalMapCycle * cycle, std::string * reason)
-{
-  const auto reject = [reason](const std::string & message) {
-    if(reason != nullptr){
-      *reason = message;
-    }
-    return false;
-  };
-  if(cycle == nullptr){
-    return reject("local map cycle output is null");
-  }
-  if(mppi_local_map_adapter_ == nullptr){
-    return reject(mppi_local_map_init_error_.empty() ?
-      "local map adapter is not initialized" : mppi_local_map_init_error_);
-  }
-
-  const rclcpp::Time now_ros = clock_->now();
-  const double now_ros_sec = now_ros.seconds();
-  if(mppi_local_map_last_ros_stamp_sec_ > 0.0 &&
-     now_ros_sec + mppi_local_map_config_.clock_rewind_tolerance_sec <
-       mppi_local_map_last_ros_stamp_sec_)
-  {
-    mppi_local_map_last_ros_stamp_sec_ = now_ros_sec;
-    return reject("ROS clock moved backwards relative to the last MPPI cycle");
-  }
-
-  const auto steady_now = std::chrono::steady_clock::now();
-  const auto handle = mppi_local_map_adapter_->handleAt(steady_now);
-  if(handle == nullptr){
-    return reject("local map adapter has no bundle yet");
-  }
-
-  MppiLocalMapContext context;
-  context.snapshot = handle->snapshot;
-  context.terrain = handle->terrain;
-  // Observation freshness is relative to this control cycle, not to the
-  // timestamp of an older (but still globally usable) snapshot.
-  context.query_stamp = now_ros_sec;
-
-  if(global_frame_ == mppi_local_map_config_.map_frame){
-    context.planner_to_map = Eigen::Isometry3d::Identity();
-  }
-  else{
-    try{
-      // Match the robot pose acquisition time. A localization correction
-      // between two "latest" lookups must not move the seed in odom.
-      const auto transform = tf2Buffer_->lookupTransform(
-        mppi_local_map_config_.map_frame, global_frame_,
-        rclcpp::Time(trans_gbl2b_.header.stamp, clock_->get_clock_type()));
-      const auto & rotation = transform.transform.rotation;
-      const auto & translation = transform.transform.translation;
-      Eigen::Quaterniond quaternion(
-        rotation.w, rotation.x, rotation.y, rotation.z);
-      if(!quaternion.coeffs().allFinite() || quaternion.norm() < 1e-9){
-        return reject("planner->map TF has an invalid rotation");
-      }
-      quaternion.normalize();
-      context.planner_to_map = Eigen::Isometry3d::Identity();
-      context.planner_to_map.linear() = quaternion.toRotationMatrix();
-      context.planner_to_map.translation() =
-        Eigen::Vector3d(translation.x, translation.y, translation.z);
-    }
-    catch(const tf2::TransformException & exception){
-      return reject(std::string("planner->map TF unavailable: ") +
-                    exception.what());
-    }
-  }
-
-  MppiLocalMapHealthInput health;
-  health.context = context;
-  health.handle_present = true;
-  health.map_healthy = handle->mapHealthy();
-  health.control_ready = handle->readyForControl();
-  health.measurement_stamp_sec = handle->measurement_stamp.seconds();
-  health.now_ros_sec = now_ros_sec;
-  health.receive_steady_sec =
-    std::chrono::duration<double>(
-      handle->receive_steady.time_since_epoch()).count();
-  health.now_steady_sec =
-    std::chrono::duration<double>(steady_now.time_since_epoch()).count();
-  health.max_age_sec = mppi_local_map_config_.max_stamp_age_sec;
-  health.future_tolerance_sec = mppi_local_map_config_.future_tolerance_sec;
-  health.clock_rewind_tolerance_sec =
-    mppi_local_map_config_.clock_rewind_tolerance_sec;
-  health.generation = handle->generation;
-  const auto health_status = MppiLocalMapHealth::validate(health);
-  if(!health_status.ok){
-    return reject(std::string("local map health rejected: ") +
-                  toString(health_status.status) + ": " + health_status.detail);
-  }
-  if(handle->status.code != dddmr_local_map::ros::AdapterCode::kOk){
-    return reject(std::string("local map adapter status is ") +
-                  dddmr_local_map::ros::toString(handle->status.code));
-  }
-
-  tf2::Quaternion base_orientation;
-  tf2::fromMsg(trans_gbl2b_.transform.rotation, base_orientation);
-  base_orientation.normalize();
-
-  cycle->handle = handle;
-  cycle->context = context;
-  cycle->initial_pose_planner = Eigen::Isometry3d::Identity();
-  cycle->initial_pose_planner.linear() =
-    Eigen::Quaterniond(
-      base_orientation.w(), base_orientation.x(), base_orientation.y(),
-      base_orientation.z()).normalized().toRotationMatrix();
-  cycle->initial_pose_planner.translation() = Eigen::Vector3d(
-    trans_gbl2b_.transform.translation.x,
-    trans_gbl2b_.transform.translation.y,
-    trans_gbl2b_.transform.translation.z);
-  cycle->generation = handle->generation;
-  cycle->measurement_stamp_sec = health.measurement_stamp_sec;
-  cycle->receive_steady_sec = health.receive_steady_sec;
-
-  mppi_local_map_last_ros_stamp_sec_ = now_ros_sec;
-  return true;
-}
-
-bool Local_Planner::revalidateMppiLocalMapCycle(
-  const MppiLocalMapCycle & cycle, std::string * reason)
-{
-  const auto reject = [reason](const std::string & message) {
-    if(reason != nullptr){
-      *reason = message;
-    }
-    return false;
-  };
-  if(mppi_local_map_adapter_ == nullptr){
-    return reject("local map adapter is not initialized");
-  }
-
-  const rclcpp::Time now_ros = clock_->now();
-  const double now_ros_sec = now_ros.seconds();
-  if(mppi_local_map_last_ros_stamp_sec_ > 0.0 &&
-     now_ros_sec + mppi_local_map_config_.clock_rewind_tolerance_sec <
-       mppi_local_map_last_ros_stamp_sec_)
-  {
-    mppi_local_map_last_ros_stamp_sec_ = now_ros_sec;
-    return reject("ROS clock moved backwards during MPPI optimization");
-  }
-
-  const auto steady_now = std::chrono::steady_clock::now();
-  const auto latest = mppi_local_map_adapter_->handleAt(steady_now);
-  if(latest == nullptr){
-    return reject("local map adapter lost its bundle during optimization");
-  }
-  if(!latest->mapHealthy() || !latest->readyForControl() ||
-     latest->status.code != dddmr_local_map::ros::AdapterCode::kOk)
-  {
-    return reject(std::string("local map adapter status became unhealthy: ") +
-                  dddmr_local_map::ros::toString(latest->status.code) +
-                  (latest->status.reason.empty() ?
-                    "" : ": " + latest->status.reason));
-  }
-  if(latest->generation != cycle.generation){
-    return reject("local map generation changed during optimization");
-  }
-
-  MppiLocalMapHealthInput health;
-  health.context = cycle.context;
-  health.handle_present = true;
-  health.map_healthy = latest->mapHealthy();
-  health.control_ready = latest->readyForControl();
-  health.measurement_stamp_sec = cycle.measurement_stamp_sec;
-  health.now_ros_sec = now_ros_sec;
-  health.receive_steady_sec = cycle.receive_steady_sec;
-  health.now_steady_sec =
-    std::chrono::duration<double>(steady_now.time_since_epoch()).count();
-  health.max_age_sec = mppi_local_map_config_.max_stamp_age_sec;
-  health.future_tolerance_sec = mppi_local_map_config_.future_tolerance_sec;
-  health.clock_rewind_tolerance_sec =
-    mppi_local_map_config_.clock_rewind_tolerance_sec;
-  health.generation = latest->generation;
-  const auto health_status =
-    MppiLocalMapHealth::validate(health, true, cycle.generation);
-  if(!health_status.ok){
-    return reject(std::string("pinned local map bundle rejected after "
-                              "optimization: ") +
-                  toString(health_status.status) + ": " +
-                  health_status.detail);
-  }
-
-  // A newer healthy frame may exist now. It is deliberately NOT used to
-  // rescore or mix the already validated weighted sequence.
-  mppi_local_map_last_ros_stamp_sec_ = now_ros_sec;
-  return true;
-}
-
-Local_Planner::MppiLocalMapCriticBundle Local_Planner::buildMppiLocalMapCriticData(
-  const std::vector<MppiCandidate> & candidates,
-  const MppiLocalMapCycle & cycle) const
-{
-  MppiLocalMapCriticBundle bundle;
-  bundle.data.trajectories.reserve(candidates.size());
-  bundle.candidate_valid.reserve(candidates.size());
-  bundle.candidate_status.reserve(candidates.size());
-  bundle.candidate_detail.reserve(candidates.size());
-
-  if(mppi_controller_.config().compute_backend == MppiComputeBackend::Cuda){
-    if(!mppi_cuda_terrain_){
-      mppi_cuda_terrain_ = makeMppiCudaTerrain();
-    }
-    if(!mppi_cuda_local_map_rollout_){
-      mppi_cuda_local_map_rollout_ = makeMppiCudaLocalMapRollout();
-    }
-    std::string terrain_reason;
-    if(!mppi_cuda_terrain_ || !mppi_cuda_terrain_->available()){
-      throw MppiCudaScoringError(
-        "CUDA terrain backend unavailable; local-map rollout has no CPU fallback");
-    }
-    std::string rollout_reason;
-    if(!mppi_cuda_local_map_rollout_ ||
-       !mppi_cuda_local_map_rollout_->available(&rollout_reason))
-    {
-      throw MppiCudaScoringError(
-        "CUDA local-map rollout backend unavailable: " +
-        (rollout_reason.empty() ? std::string("unknown reason") : rollout_reason));
-    }
-    if(cycle.context.snapshot == nullptr || cycle.context.terrain == nullptr){
-      throw MppiCudaScoringError(
-        "pinned local-map cycle has no snapshot/terrain owner");
-    }
-
-    // Upload exactly once per (snapshot owner, terrain owner, generation,
-    // version). A new generation with an unchanged map version still forces a
-    // fresh upload instead of silently reusing an older pinned scene.
-    const std::uint64_t cycle_version = cycle.context.mapVersion();
-    const bool same_scene =
-      mppi_cuda_local_map_scene_snapshot_.get() ==
-        cycle.context.snapshot.get() &&
-      mppi_cuda_local_map_scene_terrain_.get() ==
-        cycle.context.terrain.get() &&
-      mppi_cuda_local_map_scene_generation_ == cycle.generation &&
-      mppi_cuda_local_map_scene_version_ == cycle_version;
-    if(!same_scene){
-      const auto snapshot_export = cycle.context.terrain->exportSnapshot();
-      if(!snapshot_export.valid){
-        throw MppiCudaScoringError(
-          "terrain snapshot export failed: " +
-          (snapshot_export.error.empty() ? std::string("invalid snapshot") :
-           snapshot_export.error));
-      }
-      std::string upload_error;
-      if(!mppi_cuda_terrain_->upload(snapshot_export, &upload_error)){
-        throw MppiCudaScoringError(
-          "CUDA terrain snapshot upload failed: " +
-          (upload_error.empty() ? std::string("unknown error") : upload_error));
-      }
-      if(mppi_cuda_terrain_->snapshotVersion() !=
-         snapshot_export.snapshot_version)
-      {
-        throw MppiCudaScoringError(
-          "CUDA terrain upload version mismatch");
-      }
-      mppi_cuda_local_map_scene_snapshot_ = cycle.context.snapshot;
-      mppi_cuda_local_map_scene_terrain_ = cycle.context.terrain;
-      mppi_cuda_local_map_scene_generation_ = cycle.generation;
-      mppi_cuda_local_map_scene_version_ = cycle_version;
-    }
-
-    std::vector<MppiLocalMapRolloutInput> inputs;
-    inputs.reserve(candidates.size());
-    for(const auto & candidate : candidates){
-      MppiLocalMapRolloutInput input;
-      input.controls = candidate.controls;
-      input.dt = mppi_controller_.config().model_dt;
-      input.initial_pose_planner = cycle.initial_pose_planner;
-      inputs.push_back(std::move(input));
-    }
-    std::vector<MppiLocalMapRolloutResult> rollouts;
-    std::string batch_error;
-    if(!mppi_cuda_local_map_rollout_->rolloutBatch(
-        cycle.context, *mppi_cuda_terrain_, inputs, rollouts, batch_error))
-    {
-      throw MppiCudaScoringError(
-        "CUDA local-map batch rollout failed: " +
-        (batch_error.empty() ? std::string("unknown error") : batch_error));
-    }
-    if(rollouts.size() != candidates.size()){
-      throw MppiCudaScoringError(
-        "CUDA local-map batch rollout returned " +
-        std::to_string(rollouts.size()) + " results for " +
-        std::to_string(candidates.size()) + " candidates");
-    }
-    for(std::size_t i = 0; i < candidates.size(); ++i){
-      const auto validation = validateMppiLocalMapRollout(
-        cycle.context, rollouts[i], candidates[i].controls.size());
-      const bool valid = validation.ok;
-      bundle.candidate_valid.push_back(valid);
-      bundle.candidate_status.push_back(rollouts[i].status);
-      bundle.candidate_detail.push_back(
-        validation.ok ? std::string() : validation.detail);
-
-      if(valid){
-        bundle.data.obstacle_collision_point_checks +=
-          rollouts[i].trajectory.points.size();
-        bundle.data.obstacle_clearance_point_checks +=
-          rollouts[i].trajectory.points.size();
-        bundle.data.trajectories.push_back(
-          std::move(rollouts[i].trajectory));
-      }
-      else{
-        // A rejected rollout's prefix must not feed the critic or the
-        // classifier/furthest logic. Match the CPU path's empty trajectory.
-        MppiScoredTrajectory invalid;
-        invalid.controls = candidates[i].controls;
-        bundle.data.trajectories.push_back(std::move(invalid));
-      }
-    }
-  }
-  else{
-    for(const auto & candidate : candidates){
-      const auto rollout = buildMppiLocalMapRollout(cycle, candidate.controls);
-      const auto validation = validateMppiLocalMapRollout(
-        cycle.context, rollout, candidate.controls.size());
-      const bool valid = validation.ok;
-      bundle.candidate_valid.push_back(valid);
-      bundle.candidate_status.push_back(rollout.status);
-      bundle.candidate_detail.push_back(
-        validation.ok ? std::string() : validation.detail);
-
-      if(valid){
-        bundle.data.obstacle_collision_point_checks +=
-          rollout.trajectory.points.size();
-        bundle.data.obstacle_clearance_point_checks +=
-          rollout.trajectory.points.size();
-        bundle.data.trajectories.push_back(rollout.trajectory);
-      }
-      else{
-        MppiScoredTrajectory invalid;
-        invalid.controls = candidate.controls;
-        bundle.data.trajectories.push_back(std::move(invalid));
-      }
-    }
-  }
-
-  // Path metadata is derived from the pinned new terrain, not from the empty
-  // legacy obstacle snapshot. The support height is seeded from the previous
-  // projected path pose so the query walks the terrain continuously.
-  const double collision_margin =
-    mppi_critic_manager_.config().obstacles.collision_margin_distance;
-  bundle.data.path.reserve(prune_plan_.poses.size());
-  bundle.data.local_path_length = 0.0;
-  bundle.data.blocked_path_points = 0;
-  double seed_z = prune_plan_.poses.empty() ?
-    trans_gbl2b_.transform.translation.z : prune_plan_.poses.front().pose.position.z;
-  for(std::size_t i = 0; i < prune_plan_.poses.size(); ++i){
-    const auto & pose = prune_plan_.poses[i];
-    tf2::Quaternion q;
-    tf2::fromMsg(pose.pose.orientation, q);
-    q.normalize();
-    double roll = 0.0;
-    double pitch = 0.0;
-    double yaw = 0.0;
-    tf2::Matrix3x3(q).getRPY(roll, pitch, yaw);
-
-    MppiPathPoint path_point;
-    path_point.x = pose.pose.position.x;
-    path_point.y = pose.pose.position.y;
-    path_point.yaw = yaw;
-    path_point.obstacle_free = false;
-
-    dddmr_local_map::TerrainQuery query;
-    query.stamp = cycle.context.query_stamp;
-    query.position = dddmr_local_map::Vec3(path_point.x, path_point.y, seed_z);
-    query.roll = roll;
-    query.pitch = pitch;
-    query.yaw = yaw;
-    const auto terrain = cycle.context.terrain->evaluate(query);
-    if(terrain.ok()){
-      if(std::isfinite(terrain.projected_position.z())){
-        seed_z = terrain.projected_position.z();
-      }
-      path_point.obstacle_free =
-        !std::isfinite(terrain.obstacle_clearance) ||
-        terrain.obstacle_clearance >= collision_margin;
-    }
-    path_point.z = seed_z;
-    if(!path_point.obstacle_free){
-      ++bundle.data.blocked_path_points;
-    }
-
-    bundle.data.path.push_back(path_point);
-    if(i > 0){
-      const auto & previous = prune_plan_.poses[i - 1];
-      bundle.data.local_path_length += getDistanceBTWPoseStamp(previous, pose);
-    }
-  }
-  bundle.data.path_obstacle_occupancy_ratio = bundle.data.path.empty() ?
-    0.0 : static_cast<double>(bundle.data.blocked_path_points) /
-            static_cast<double>(bundle.data.path.size());
-
-  bundle.data.robot_x = trans_gbl2b_.transform.translation.x;
-  bundle.data.robot_y = trans_gbl2b_.transform.translation.y;
-  bundle.data.robot_yaw = getRobotYaw();
-  const auto robot_path_projection = projectPointOntoMppiPath(
-    bundle.data.path, bundle.data.robot_x, bundle.data.robot_y);
-  bundle.data.robot_path_offset = robot_path_projection.signed_offset;
-  bundle.data.robot_path_offset_valid = robot_path_projection.valid;
-  bundle.data.vx_min = mppi_controller_.config().vx_min;
-  bundle.data.vx_max = mppi_controller_.config().vx_max;
-  bundle.data.min_turning_radius =
-    mppi_controller_.config().wheelbase /
-    std::max(1e-6, std::tan(mppi_controller_.config().max_steer));
-  bundle.data.model_dt = mppi_controller_.config().model_dt;
-  if(bundle.data.blocked_path_points >= 3){
-    bundle.lateral_profile = measureMppiLateralOccupancyForLocalMap(
-      bundle.data.path, cycle);
-  }
-  return bundle;
-}
-
-MppiLateralOccupancyProfile Local_Planner::measureMppiLateralOccupancyForLocalMap(
-  const std::vector<MppiPathPoint> & path,
-  const MppiLocalMapCycle & cycle) const
-{
-  MppiLateralOccupancyProfile profile;
-  if(!mppi_bypass_geometry_enabled_ || path.empty() ||
-    cycle.context.terrain == nullptr)
-  {
-    return profile;
-  }
-  const double collision_margin =
-    mppi_critic_manager_.config().obstacles.collision_margin_distance;
-  const double query_stamp = cycle.context.query_stamp;
-  const auto probe_blocked = [&](const MppiPathPoint & probe) {
-      dddmr_local_map::TerrainQuery query;
-      query.stamp = query_stamp;
-      query.position = dddmr_local_map::Vec3(probe.x, probe.y, probe.z);
-      query.roll = 0.0;
-      query.pitch = 0.0;
-      query.yaw = probe.yaw;
-      const auto terrain = cycle.context.terrain->evaluate(query);
-      if(!terrain.ok()){
-        // Outside the map is not evidence of free space.
-        return true;
-      }
-      return std::isfinite(terrain.obstacle_clearance) &&
-        terrain.obstacle_clearance < collision_margin;
-    };
-  // Every terrain query already tests the whole rigid body OBB, so the probe
-  // at the anchor's longitudinal position covers the footprint along the route
-  // as well; extra along-route terrain queries would only add cost.
-  MppiLateralProfileConfig profile_config = mppi_lateral_profile_config_;
-  profile_config.max_longitudinal_offset = 0.0;
-  return measureMppiLateralOccupancyProfile(
-    path, probe_blocked, profile_config);
 }
 
 MppiLateralOccupancyProfile Local_Planner::measureMppiLateralOccupancyForObstacleCloud(
@@ -3047,436 +3304,6 @@ void Local_Planner::maybeLogMppiBlockedDiagnostics(
     blocked_path_points,
     optimal_collision.str().c_str(),
     corridor.str().c_str());
-}
-
-base_trajectory::Trajectory Local_Planner::buildTrajectoryFromProjectedMppiPoses(
-  const std::vector<Eigen::Isometry3d> & poses,
-  const rclcpp::Time & stamp) const
-{
-  const double time_step = std::max(0.02, mppi_controller_.config().model_dt);
-  const unsigned int steps =
-    static_cast<unsigned int>(std::max<std::size_t>(1, poses.size()));
-  base_trajectory::Trajectory trajectory(0.0, 0.0, 0.0, time_step, steps);
-  trajectory.cost_ = 0.0;
-
-  for(const auto & projected_pose : poses){
-    geometry_msgs::msg::PoseStamped pose;
-    pose.header.frame_id = global_frame_;
-    pose.header.stamp = stamp;
-    pose.pose.position.x = projected_pose.translation().x();
-    pose.pose.position.y = projected_pose.translation().y();
-    pose.pose.position.z = projected_pose.translation().z();
-    Eigen::Quaterniond orientation(projected_pose.linear());
-    orientation.normalize();
-    pose.pose.orientation.x = orientation.x();
-    pose.pose.orientation.y = orientation.y();
-    pose.pose.orientation.z = orientation.z();
-    pose.pose.orientation.w = orientation.w();
-    const auto cuboid = transformRobotCuboid(pose);
-    trajectory.addPoint(pose, cuboid, computeCuboidMinMax(cuboid));
-  }
-  return trajectory;
-}
-
-dddmr_sys_core::PlannerState Local_Planner::computeMppiLocalMapControlCommand(
-  const std::string & controller_name,
-  geometry_msgs::msg::Twist * cmd_vel)
-{
-  const MppiControl measured_speed{
-    robot_state_.twist.twist.linear.x,
-    robot_state_.twist.twist.angular.z};
-  const auto stop = [&](const dddmr_sys_core::PlannerState state,
-                        const std::string & reason) {
-    resetMppiLocalMapSequenceOnFailure(measured_speed);
-    if(cmd_vel != nullptr){
-      cmd_vel->linear.x = 0.0;
-      cmd_vel->linear.y = 0.0;
-      cmd_vel->linear.z = 0.0;
-      cmd_vel->angular.x = 0.0;
-      cmd_vel->angular.y = 0.0;
-      cmd_vel->angular.z = 0.0;
-    }
-    RCLCPP_WARN_THROTTLE(
-      this->get_logger().get_child(name_), *clock_, 2000,
-      "MPPI local-map trigger: state=STOP, action=stop_wait, reason=%s, controller=%s, route_version=%zu, goal_seq=%zu, source=%s",
-      reason.c_str(),
-      controller_name.c_str(),
-      route_version_,
-      goal_seq_,
-      route_source_label_.c_str());
-    return state;
-  };
-
-  if(!mppi_local_map_init_error_.empty()){
-    return stop(dddmr_sys_core::ALL_TRAJECTORIES_FAIL,
-                mppi_local_map_init_error_);
-  }
-
-  ControllerContext context;
-  const auto context_state = prepareControllerContext(&context);
-  if(context_state != dddmr_sys_core::TRAJECTORY_FOUND){
-    resetMppiLocalMapSequenceOnFailure(measured_speed);
-    if(cmd_vel != nullptr){
-      cmd_vel->linear.x = 0.0;
-      cmd_vel->linear.y = 0.0;
-      cmd_vel->linear.z = 0.0;
-      cmd_vel->angular.x = 0.0;
-      cmd_vel->angular.y = 0.0;
-      cmd_vel->angular.z = 0.0;
-    }
-    return context_state;
-  }
-
-  // New-backend blocked handling comes from terrain/path metadata. Legacy
-  // perception blocked opinions are intentionally not used here; route and
-  // speed context above remain mandatory.
-  const double mppi_cycle_speed_cap =
-    mppiSpeedCap(context.current_allowed_max_linear_speed);
-  MppiLocalMapCycle cycle;
-  std::string cycle_reason;
-  if(!acquireMppiLocalMapCycle(&cycle, &cycle_reason)){
-    return stop(dddmr_sys_core::ALL_TRAJECTORIES_FAIL, cycle_reason);
-  }
-
-  if(context.current_allowed_max_linear_speed > 0.0 &&
-     context.current_allowed_max_linear_speed < mppi_controller_.config().vx_min)
-  {
-    return stop(
-      dddmr_sys_core::ALL_TRAJECTORIES_FAIL,
-      "speed cap is below the configured MPPI minimum");
-  }
-
-  std::size_t mppi_blocked_path_points = 0;
-  double mppi_robot_path_offset = 0.0;
-  bool mppi_robot_path_offset_valid = false;
-  MppiLateralOccupancyProfile mppi_lateral_profile;
-  MppiBypassSide mppi_preferred_bypass_side = MppiBypassSide::Neutral;
-  double mppi_left_detour = 0.0;
-  double mppi_right_detour = 0.0;
-  bool mppi_detour_valid = false;
-  std::size_t mppi_valid_scores = 0;
-  std::size_t mppi_invalid_terrain_candidates = 0;
-  std::size_t mppi_scored_trajectories = 0;
-
-  const auto scoring_start = std::chrono::steady_clock::now();
-  auto score_function =
-    [&](const std::vector<MppiCandidate> & candidates)
-      -> std::vector<MppiCandidateScore> {
-      auto bundle = buildMppiLocalMapCriticData(candidates, cycle);
-      mppi_scored_trajectories = bundle.data.trajectories.size();
-      mppi_blocked_path_points = bundle.data.blocked_path_points;
-      mppi_lateral_profile = bundle.lateral_profile;
-      mppi_preferred_bypass_side = preferredMppiBypassSide(mppi_lateral_profile);
-      mppi_robot_path_offset = bundle.data.robot_path_offset;
-      mppi_robot_path_offset_valid = bundle.data.robot_path_offset_valid;
-      mppi_left_detour = mppiBypassBandDetour(
-        mppi_lateral_profile, MppiBypassSide::Left, mppi_robot_path_offset);
-      mppi_right_detour = mppiBypassBandDetour(
-        mppi_lateral_profile, MppiBypassSide::Right, mppi_robot_path_offset);
-      mppi_detour_valid = mppi_robot_path_offset_valid &&
-        std::isfinite(mppi_left_detour) && std::isfinite(mppi_right_detour);
-      mppi_invalid_terrain_candidates = 0;
-      for(const bool valid : bundle.candidate_valid){
-        if(!valid){
-          ++mppi_invalid_terrain_candidates;
-        }
-      }
-
-      MppiCriticResult critic_result;
-      if(mppi_controller_.config().compute_backend ==
-         MppiComputeBackend::Cuda)
-      {
-        if(!mppi_cuda_critics_){
-          mppi_cuda_critics_ = makeMppiCudaCritics();
-        }
-        std::string critic_reason;
-        if(!mppi_cuda_critics_ || !mppi_cuda_critics_->available(&critic_reason)){
-          throw MppiCudaScoringError(
-            "CUDA critics unavailable: " +
-            (critic_reason.empty() ? std::string("unknown reason") :
-             critic_reason));
-        }
-        std::string critic_error;
-        if(!mppi_cuda_critics_->score(
-            mppi_critic_manager_.config(), bundle.data, critic_result,
-            critic_error))
-        {
-          throw MppiCudaScoringError(
-            "CUDA critics failed: " +
-            (critic_error.empty() ? std::string("unknown error") :
-             critic_error));
-        }
-      }
-      else{
-        critic_result = mppi_critic_manager_.score(bundle.data);
-      }
-      if(critic_result.fail_flag ||
-         critic_result.scores.size() != candidates.size())
-      {
-        return std::vector<MppiCandidateScore>(
-          candidates.size(), MppiCandidateScore{false, -1.0});
-      }
-
-      if(mppi_cycle_speed_cap > 0.0){
-        for(std::size_t i = 0; i < candidates.size(); ++i){
-          if(!mppiSequenceRespectsSpeedCap(
-              candidates[i].controls,
-              measured_speed.vx,
-              mppi_cycle_speed_cap,
-              mppi_controller_.config().shift_control_sequence,
-              mppi_controller_.config().ax_min,
-              mppi_controller_.config().model_dt,
-              mppi_controller_.config().controller_period,
-              mppi_controller_.config().ax_max))
-          {
-            critic_result.scores[i] = MppiCandidateScore{false, -1.0};
-          }
-        }
-      }
-
-      // Terrain/support invalid rollouts are hard-rejected regardless of
-      // whether the optional obstacle critic is enabled or disabled.
-      for(std::size_t i = 0; i < candidates.size(); ++i){
-        if(!bundle.candidate_valid[i]){
-          critic_result.scores[i] = MppiCandidateScore{false, -1.0};
-        }
-      }
-      annotateMppiCandidateMetadata(bundle.data, &critic_result);
-
-      mppi_valid_scores = 0;
-      for(const auto & score : critic_result.scores){
-        if(score.valid && std::isfinite(score.cost) && score.cost >= 0.0){
-          ++mppi_valid_scores;
-        }
-      }
-      return critic_result.scores;
-    };
-
-  constexpr std::size_t max_optimization_attempts = 2;
-  const MppiAvoidanceState entry_avoidance_state =
-    mppi_controller_.avoidanceState();
-  MppiResult result;
-  MppiLocalMapRolloutResult final_rollout;
-  bool final_engine_valid = false;
-  std::size_t optimization_attempts = 0;
-  for(; optimization_attempts < max_optimization_attempts;
-      ++optimization_attempts)
-  {
-    try{
-    result = mppi_controller_.optimizeBatch(
-      measured_speed,
-      score_function,
-      [&]() {
-        MppiDirectionalContext context{
-          mppi_blocked_path_points >= 3,
-          mppi_robot_path_offset,
-          mppi_robot_path_offset_valid};
-        context.preferred_side = mppi_preferred_bypass_side;
-        context.left_detour = mppi_left_detour;
-        context.right_detour = mppi_right_detour;
-        context.detour_valid = mppi_detour_valid;
-        return context;
-      },
-      mppi_cycle_speed_cap,
-      [&](bool) {
-        const auto metadata = buildMppiLocalMapCriticData({}, cycle);
-        const MppiDirectedRetreat::PoseValidator validator =
-          [&](MppiRetreatPose & pose) {
-            MppiLocalMapRolloutInput input;
-            input.controls = {MppiControl{0.0, 0.0}};
-            input.dt = mppi_controller_.config().model_dt;
-            input.initial_pose_planner = Eigen::Isometry3d::Identity();
-            input.initial_pose_planner.linear() =
-              (Eigen::AngleAxisd(pose.yaw, Eigen::Vector3d::UnitZ()) *
-               Eigen::AngleAxisd(pose.pitch, Eigen::Vector3d::UnitY()) *
-               Eigen::AngleAxisd(pose.roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
-            input.initial_pose_planner.translation() = Eigen::Vector3d(pose.x, pose.y, pose.z);
-            const auto rollout = rolloutMppiLocalMap(cycle.context, input);
-            if(!validateMppiLocalMapRollout(cycle.context, rollout, 1).ok){return false;}
-            // Propagate the actual terrain projection into the next search
-            // primitive, including its support height and full orientation.
-            const auto & projected = rollout.projected_start_pose;
-            pose.x = projected.translation().x();
-            pose.y = projected.translation().y();
-            pose.z = projected.translation().z();
-            const Eigen::Quaterniond q(projected.linear());
-            tf2::Matrix3x3(tf2::Quaternion(q.x(), q.y(), q.z(), q.w())).getRPY(
-              pose.roll, pose.pitch, pose.yaw);
-            return true;
-          };
-        // mapVersion is retained as an ABI-compatible argument but the core
-        // ignores it: per-voxel freshness also depends on query_stamp/age, so
-        // the remaining route is revalidated every update.
-        return computeMppiDirectedRetreat(
-          measured_speed, metadata.data.path, context.current_allowed_max_linear_speed,
-          validator, cycle.context.mapVersion());      });
-    }
-    catch(const MppiCudaScoringError & error){
-      RCLCPP_ERROR(
-        this->get_logger().get_child(name_),
-        "MPPI local-map CUDA scoring failed; stopping without CPU fallback: %s",
-        error.what());
-      return stop(
-        dddmr_sys_core::ALL_TRAJECTORIES_FAIL,
-        std::string("CUDA scoring failed: ") + error.what());
-    }
-    if(!result.backend_error.empty()){
-      RCLCPP_ERROR(
-        this->get_logger().get_child(name_),
-        "MPPI local-map CUDA backend failed; stopping without CPU fallback: %s",
-        result.backend_error.c_str());
-      return stop(
-        dddmr_sys_core::ALL_TRAJECTORIES_FAIL,
-        std::string("CUDA backend failed: ") + result.backend_error);
-    }
-    if(!result.has_valid_control){
-      break;
-    }
-
-    final_rollout = buildMppiLocalMapRollout(
-      cycle, result.optimal_sequence);
-    const auto validation = validateMppiLocalMapRollout(
-      cycle.context, final_rollout, result.optimal_sequence.size());
-    if(!validation.ok){
-      RCLCPP_WARN_THROTTLE(
-        this->get_logger().get_child(name_), *clock_, 2000,
-        "MPPI local-map final rollout rejected, resetting sequence: %s",
-        validation.detail.c_str());
-      if(mppi_directed_retreat_.active()){
-        // A final backend rejection also makes the retained directed route
-        // unexecutable; invalidate it into braking instead of only resetting
-        // the unrelated MPPI warm start.
-        invalidateMppiDirectedRetreat();
-      }
-      mppi_controller_.resetControlSequenceForRetry(
-        measured_speed, entry_avoidance_state);
-      continue;
-    }
-
-    if(mppi_cycle_speed_cap > 0.0 &&
-       !mppiSequenceRespectsSpeedCap(
-         result.optimal_sequence,
-         measured_speed.vx,
-         mppi_cycle_speed_cap,
-         mppi_controller_.config().shift_control_sequence,
-         mppi_controller_.config().ax_min,
-         mppi_controller_.config().model_dt,
-         mppi_controller_.config().controller_period,
-         mppi_controller_.config().ax_max))
-    {
-      RCLCPP_WARN_THROTTLE(
-        this->get_logger().get_child(name_), *clock_, 2000,
-        "MPPI local-map final weighted sequence violates the speed cap, resetting sequence");
-      mppi_controller_.resetControlSequenceForRetry(
-        measured_speed, entry_avoidance_state);
-      continue;
-    }
-
-    // Recheck the pinned bundle age plus current adapter status/generation.
-    // A newer healthy frame may be present now, but it is not rescored here.
-    std::string recheck_reason;
-    if(!revalidateMppiLocalMapCycle(cycle, &recheck_reason)){
-      return stop(dddmr_sys_core::ALL_TRAJECTORIES_FAIL, recheck_reason);
-    }
-    final_engine_valid = true;
-    ++optimization_attempts;
-    break;
-  }
-
-  const double scoring_ms = std::chrono::duration<double, std::milli>(
-    std::chrono::steady_clock::now() - scoring_start).count();
-  RCLCPP_INFO_THROTTLE(
-    this->get_logger().get_child(name_), *clock_, 2000,
-    "MPPI local-map debug: controller=%s, environment=local_map, map_version=%llu, generation=%llu, scoring_ms=%.2f, trajectories=%zu, valid_scores=%zu, terrain_invalid=%zu, blocked_path_points=%zu, path_offset=%.3f, preferred_side=%s, obstacle_offset=%.3f, lateral_profile_valid=%d, attempts=%zu, final_valid=%d, best_cost=%.3f, cmd_vx=%.3f, cmd_wz=%.3f, allowed_max_speed=%.3f",
-    controller_name.c_str(),
-    static_cast<unsigned long long>(cycle.context.mapVersion()),
-    static_cast<unsigned long long>(cycle.generation),
-    scoring_ms,
-    mppi_scored_trajectories,
-    mppi_valid_scores,
-    mppi_invalid_terrain_candidates,
-    mppi_blocked_path_points,
-    mppi_robot_path_offset,
-    toString(mppi_preferred_bypass_side),
-    mppi_lateral_profile.obstacle_offset,
-    mppi_lateral_profile.valid ? 1 : 0,
-    optimization_attempts,
-    final_engine_valid ? 1 : 0,
-    result.best_cost,
-    result.command.vx,
-    result.command.wz,
-    context.current_allowed_max_linear_speed);
-
-  if(result.reverse_recovery_active || result.reverse_candidates_generated ||
-     result.reverse_budget_exhausted)
-  {
-    RCLCPP_WARN_THROTTLE(
-      this->get_logger().get_child(name_), *clock_, 2000,
-      "MPPI reverse telemetry (distance cap removed): active=%d, motion=%d, generated=%d, used=%.3f, remaining=%.3f, exhausted=%d, cmd_vx=%.3f, cmd_wz=%.3f, measured_vx=%.3f",
-      result.reverse_recovery_active ? 1 : 0,
-      result.reverse_motion_active ? 1 : 0,
-      result.reverse_candidates_generated ? 1 : 0,
-      result.reverse_distance_used,
-      result.reverse_distance_remaining,
-      result.reverse_budget_exhausted ? 1 : 0,
-      result.command.vx,
-      result.command.wz,
-      measured_speed.vx);
-  }
-
-  if(!result.has_valid_control){
-    if(mppi_directed_retreat_.active()){
-      // Recovery still owns the cycle; stop and wait instead of asking the
-      // global planner to replace a route that is still being recovered.
-      return stop(
-        dddmr_sys_core::PATH_BLOCKED_WAIT,
-        "directed retreat braking");
-    }
-    return stop(
-      dddmr_sys_core::PATH_BLOCKED_REPLANNING,
-      result.reverse_budget_exhausted ?
-      "MPPI reverse episode distance exhausted" :
-      "all MPPI local-map candidates were rejected");
-  }
-  if(!final_engine_valid){
-    return stop(dddmr_sys_core::PATH_BLOCKED_REPLANNING,
-                "no collision-free final weighted sequence in the pinned map");
-  }
-
-  mppi_last_command_ = result.command;
-  if(cmd_vel != nullptr){
-    cmd_vel->linear.x = result.command.vx;
-    cmd_vel->linear.y = 0.0;
-    cmd_vel->linear.z = 0.0;
-    cmd_vel->angular.x = 0.0;
-    cmd_vel->angular.y = 0.0;
-    cmd_vel->angular.z = result.command.wz;
-  }
-
-  // The final projected pose vector is the exact source for visualization;
-  // no second map query or re-integration is performed.
-  const auto best_traj = buildTrajectoryFromProjectedMppiPoses(
-    final_rollout.projected_poses, clock_->now());
-  publishDebugPath(
-    buildPathFromTrajectory(best_traj),
-    pub_best_trajectory_path_,
-    "mppi_local_map_best_trajectory",
-    route_version_,
-    goal_seq_,
-    route_source_label_,
-    true);
-
-  if(debug_publish_best_trajectory_ &&
-     pub_best_trajectory_pose_->get_subscription_count() > 0)
-  {
-    geometry_msgs::msg::PoseArray best_pose_arr;
-    trajectory2posearray_cuboids(best_traj, best_pose_arr);
-    best_pose_arr.header.frame_id = global_frame_;
-    best_pose_arr.header.stamp = clock_->now();
-    pub_best_trajectory_pose_->publish(best_pose_arr);
-  }
-
-  return dddmr_sys_core::TRAJECTORY_FOUND;
 }
 
 void Local_Planner::resetLocalRouteTrackingState()
@@ -3869,7 +3696,7 @@ bool Local_Planner::buildHeadingReferenceFromPoseOrientation(
 }
 
 void Local_Planner::parseCuboid(){
-  marker_edge_.header.frame_id = perception_3d_ros_->getGlobalUtils()->getRobotFrame();;
+  marker_edge_.header.frame_id = robot_frame_;
   marker_edge_.header.stamp = clock_->now();
   marker_edge_.action = visualization_msgs::msg::Marker::ADD;
   marker_edge_.type = visualization_msgs::msg::Marker::LINE_LIST;
@@ -3984,7 +3811,9 @@ bool Local_Planner::isGoalHeadingAligned(){
 
   //@Update the value to critics that allow the robot to turn by shortest angle
   double yaw = getShortestAngleFromPose2RobotHeading(tf2_trans_gbl2goal);
-  mpc_critics_ros_->getSharedDataPtr()->heading_deviation_ = yaw;
+  if(mpc_critics_ros_ && mpc_critics_ros_->getSharedDataPtr()){
+    mpc_critics_ros_->getSharedDataPtr()->heading_deviation_ = yaw;
+  }
   
   RCLCPP_DEBUG(this->get_logger().get_child(name_), "Heading difference to goal is %.2f", yaw);
 
@@ -4132,7 +3961,7 @@ bool Local_Planner::prunePlan(double forward_distance, double backward_distance)
 
   prune_plan_.poses.clear();
   pcl_prune_plan_.clear();
-  prune_plan_.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+  prune_plan_.header.frame_id = global_frame_;
   prune_plan_.header.stamp = clock_->now();
   last_prune_used_cache_ = false;
 
@@ -4296,7 +4125,7 @@ void Local_Planner::getBestTrajectory(std::string traj_gen_name, base_trajectory
   }
 
   if(publish_accepted_trajectory){
-    accepted_pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+    accepted_pose_arr.header.frame_id = global_frame_;
     accepted_pose_arr.header.stamp = clock_->now();
     pub_accepted_trajectory_pose_array_->publish(accepted_pose_arr);
   }
@@ -4304,7 +4133,7 @@ void Local_Planner::getBestTrajectory(std::string traj_gen_name, base_trajectory
   if(publish_best_trajectory){
     geometry_msgs::msg::PoseArray best_pose_arr;
     trajectory2posearray_cuboids(best_traj, best_pose_arr);
-    best_pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+    best_pose_arr.header.frame_id = global_frame_;
     best_pose_arr.header.stamp = clock_->now();
     pub_best_trajectory_pose_->publish(best_pose_arr);
   }
@@ -4381,7 +4210,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeVelocityCommand(std::string t
   #endif
 
   if(publish_all_trajectories){
-    pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+    pose_arr.header.frame_id = global_frame_;
     pose_arr.header.stamp = clock_->now();
     pub_trajectory_pose_array_->publish(pose_arr);
   }
@@ -4474,7 +4303,6 @@ dddmr_sys_core::PlannerState Local_Planner::computeRppControlCommand(
     }
 
     const double heading_error = getShortestAngleFromPose2RobotHeading(reference_pose);
-    mpc_critics_ros_->getSharedDataPtr()->heading_deviation_ = heading_error;
     curvature =
       2.0 * std::sin(heading_error) / std::max(0.05, rpp_alignment_lookahead_distance_);
   }
@@ -4547,15 +4375,12 @@ dddmr_sys_core::PlannerState Local_Planner::computeRppControlCommand(
     std::max(-rpp_max_angular_velocity_,
       std::min(rpp_max_angular_velocity_, linear_velocity * curvature));
   auto predicted_traj = buildPredictedTrajectory(linear_velocity, angular_velocity);
-  {
-    std::unique_lock<mpc_critics::StackedScoringModel::model_mutex_t> critics_lock(
-      *(mpc_critics_ros_->getStackedScoringModelPtr()->getMutex()));
-    updateCriticSharedData(
+  if(isRppTrajectoryInCollision(
+      predicted_traj,
       context.aggregate_observation,
-      context.aggregate_observation_kdtree);
-    mpc_critics_ros_->scoreTrajectory(
-      rpp_critic_trajectory_generator_name_,
-      predicted_traj);
+      context.aggregate_observation_kdtree))
+  {
+    predicted_traj.cost_ = -1.0;
   }
 
   publishDebugPath(
@@ -4570,7 +4395,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeRppControlCommand(
   if(debug_publish_best_trajectory_ && pub_best_trajectory_pose_->get_subscription_count() > 0){
     geometry_msgs::msg::PoseArray best_pose_arr;
     trajectory2posearray_cuboids(predicted_traj, best_pose_arr);
-    best_pose_arr.header.frame_id = perception_3d_ros_->getGlobalUtils()->getGblFrame();
+    best_pose_arr.header.frame_id = global_frame_;
     best_pose_arr.header.stamp = clock_->now();
     pub_best_trajectory_pose_->publish(best_pose_arr);
   }
@@ -4581,22 +4406,13 @@ dddmr_sys_core::PlannerState Local_Planner::computeRppControlCommand(
   }
 
   if(predicted_traj.cost_ < 0.0){
-    const char * reject_reason = "unknown";
-    if(std::fabs(predicted_traj.cost_ + 1.0) < 1e-6){
-      reject_reason = "collision";
-    }
-    else if(std::fabs(predicted_traj.cost_ + 4.0) < 1e-6){
-      reject_reason = "pure_pursuit";
-    }
-    else if(std::fabs(predicted_traj.cost_ + 12.0) < 1e-6){
-      reject_reason = "toward_global_plan";
-    }
+    const bool is_collision = std::fabs(predicted_traj.cost_ + 1.0) < 1e-6;
     RCLCPP_WARN_THROTTLE(
       this->get_logger().get_child(name_), *clock_, 2000,
-      "RPP trigger: state=%s, action=%s, reason=critic_reject_%s, controller=%s, route_version=%zu, goal_seq=%zu, source=%s, cost=%.2f, linear_velocity=%.2f, angular_velocity=%.3f, curvature=%.3f, prediction_horizon=%.2f",
-      std::fabs(predicted_traj.cost_ + 1.0) < 1e-6 ? "PATH_BLOCKED_REPLANNING" : "ALL_TRAJECTORIES_FAIL",
-      std::fabs(predicted_traj.cost_ + 1.0) < 1e-6 ? "route_replan" : "stop_wait",
-      reject_reason,
+      "RPP trigger: state=%s, action=%s, reason=%s, controller=%s, route_version=%zu, goal_seq=%zu, source=%s, cost=%.2f, linear_velocity=%.2f, angular_velocity=%.3f, curvature=%.3f, prediction_horizon=%.2f",
+      is_collision ? "PATH_BLOCKED_REPLANNING" : "ALL_TRAJECTORIES_FAIL",
+      is_collision ? "route_replan" : "stop_wait",
+      is_collision ? "rpp_collision" : "rpp_rejected",
       controller_name.c_str(),
       route_version_,
       goal_seq_,
@@ -4607,7 +4423,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeRppControlCommand(
       curvature,
       rpp_prediction_horizon_sec_);
 
-    if(std::fabs(predicted_traj.cost_ + 1.0) < 1e-6){
+    if(is_collision){
       return dddmr_sys_core::PATH_BLOCKED_REPLANNING;
     }
 
@@ -4630,12 +4446,23 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   const std::string & controller_name,
   geometry_msgs::msg::Twist * cmd_vel)
 {
-  // Fail closed: an invalid environment selector or failed local-map setup
-  // must never silently continue with the legacy point cloud backend.
-  if(!mppi_local_map_init_error_.empty() ||
-     mppi_environment_backend_ == MppiEnvironmentBackend::kLocalMap)
-  {
-    return computeMppiLocalMapControlCommand(controller_name, cmd_vel);
+  const auto mppi_cycle_start = std::chrono::steady_clock::now();
+  // Fail closed: an invalid environment selector must never silently continue
+  // with the legacy point cloud backend.
+  if(!mppi_environment_backend_error_.empty()){
+    RCLCPP_ERROR_THROTTLE(
+      this->get_logger().get_child(name_), *clock_, 2000,
+      "MPPI environment backend selector is invalid, stopping: %s",
+      mppi_environment_backend_error_.c_str());
+    if(cmd_vel != nullptr){
+      cmd_vel->linear.x = 0.0;
+      cmd_vel->linear.y = 0.0;
+      cmd_vel->linear.z = 0.0;
+      cmd_vel->angular.x = 0.0;
+      cmd_vel->angular.y = 0.0;
+      cmd_vel->angular.z = 0.0;
+    }
+    return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
   }
   if(mppi_environment_backend_ == MppiEnvironmentBackend::kTiltedPlane2D &&
      !mppi_tilted_plane_init_error_.empty())
@@ -4644,6 +4471,23 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
       this->get_logger().get_child(name_), *clock_, 2000,
       "MPPI tilted-plane backend is not initialized, stopping: %s",
       mppi_tilted_plane_init_error_.c_str());
+    if(cmd_vel != nullptr){
+      cmd_vel->linear.x = 0.0;
+      cmd_vel->linear.y = 0.0;
+      cmd_vel->linear.z = 0.0;
+      cmd_vel->angular.x = 0.0;
+      cmd_vel->angular.y = 0.0;
+      cmd_vel->angular.z = 0.0;
+    }
+    return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
+  }
+  if(mppi_environment_backend_ == MppiEnvironmentBackend::kGpuLocalGrid &&
+     !mppi_gpu_local_grid_init_error_.empty())
+  {
+    RCLCPP_ERROR_THROTTLE(
+      this->get_logger().get_child(name_), *clock_, 2000,
+      "MPPI gpu_local_grid backend is not initialized, stopping: %s",
+      mppi_gpu_local_grid_init_error_.c_str());
     if(cmd_vel != nullptr){
       cmd_vel->linear.x = 0.0;
       cmd_vel->linear.y = 0.0;
@@ -4718,12 +4562,15 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   // Scene composition (frozen transform, height filtering, grid build and
   // planar reference) is host work outside scoring_ms; -1 in legacy mode.
   double mppi_plane_build_ms = -1.0;
-  if(mppi_environment_backend_ == MppiEnvironmentBackend::kTiltedPlane2D){
+  if(mppi_environment_backend_ == MppiEnvironmentBackend::kTiltedPlane2D ||
+     mppi_environment_backend_ == MppiEnvironmentBackend::kGpuLocalGrid)
+  {
     const auto stop_plane_cycle = [&](const std::string & reason) {
         if(mppi_directed_retreat_.active()){
           invalidateMppiDirectedRetreat();
         }
-        resetMppiLocalMapSequenceOnFailure(measured_speed);
+        mppi_controller_.resetControlSequence(measured_speed);
+        mppi_last_command_ = measured_speed;
         if(cmd_vel != nullptr){
           cmd_vel->linear.x = 0.0;
           cmd_vel->linear.y = 0.0;
@@ -4734,13 +4581,17 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
         }
         RCLCPP_ERROR_THROTTLE(
           this->get_logger().get_child(name_), *clock_, 2000,
-          "MPPI tilted-plane cycle rejected, stopping: %s",
-          reason.c_str());
+          "MPPI %s cycle rejected, stopping: %s",
+          toString(mppi_environment_backend_), reason.c_str());
         return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
       };
     std::string plane_reason;
     const auto plane_build_start = std::chrono::steady_clock::now();
-    if(!composeMppiTiltedPlaneScene(context, &planar_scene, &plane_reason)){
+    const bool composed =
+      (mppi_environment_backend_ == MppiEnvironmentBackend::kGpuLocalGrid) ?
+      composeMppiGpuLocalGridScene(&planar_scene, &plane_reason) :
+      composeMppiTiltedPlaneScene(context, &planar_scene, &plane_reason);
+    if(!composed){
       return stop_plane_cycle(plane_reason);
     }
     mppi_plane_build_ms = std::chrono::duration<double, std::milli>(
@@ -4749,6 +4600,37 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   }
 
   const auto mppi_scoring_start = std::chrono::steady_clock::now();
+  const auto & mppi_config = mppi_controller_.config();
+  const auto bypass_target = planar != nullptr ?
+    makeMppiPlanarBypassProgressTarget(*planar) : MppiPlanarBypassProgressTarget{};
+  const auto & critic_config = mppi_critic_manager_.config();
+  const double goal_approach_weight = critic_config.goal.cost_weight;
+  const double goal_approach_range = xy_goal_tolerance_ + 0.35;
+  Eigen::Vector2d goal_offset_map_xy = Eigen::Vector2d::Zero();
+  double goal_approach_distance = -1.0;
+  bool goal_approach_active = false;
+  if(planar != nullptr && !global_plan_.empty()){
+    const auto & goal = global_plan_.back();
+    goal_offset_map_xy = Eigen::Vector2d(goal.pose.position.x, goal.pose.position.y) -
+      planar->frame.planner_to_base.translation().head<2>();
+    goal_approach_distance = goal_offset_map_xy.norm();
+    // Only apply the arrival cost on the final, unobstructed route section.
+    // The cropped path can contain points behind the vehicle.
+    goal_approach_active = goal_approach_distance > xy_goal_tolerance_ &&
+      goal_approach_distance <= goal_approach_range && planar->blocked_path_points == 0 &&
+      !prune_plan_.poses.empty() && getDistanceBTWPoseStamp(prune_plan_.poses.back(), goal) < 1e-6 &&
+      getGlobalPlanArcDistance(local_route_progress_index_, global_plan_.size() - 1) <=
+      goal_approach_range + 0.15 && std::isfinite(goal_approach_weight) &&
+      goal_approach_weight > 0.0 && std::find(
+        critic_config.critics.begin(), critic_config.critics.end(), "GoalCritic") !=
+      critic_config.critics.end();
+  }
+  const auto bypass_progress = [&](const MppiScoredTrajectory & trajectory, MppiBypassSide side) {
+      const std::size_t command_index =
+        mppi_config.shift_control_sequence && trajectory.controls.size() > 1 ? 1 : 0;
+      return evaluateMppiPlanarBypassProgress(
+        bypass_target, trajectory, side, std::max(0.02, mppi_config.model_dt), command_index);
+    };
   // Tilted-plane mode never builds a PCL snapshot: the frozen 2-D grid is the
   // only obstacle representation. Every planar branch below is snapshot-free,
   // so the legacy object stays empty instead of aliasing an unrelated cloud.
@@ -4815,12 +4697,16 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
     [&](const std::vector<MppiCandidate> & candidates) -> std::vector<MppiCandidateScore> {
       mppi_term_costs.clear();
       mppi_last_scores.clear();
+      const bool use_gpu_zero_readback =
+        planar != nullptr &&
+        mppi_controller_.config().compute_backend == MppiComputeBackend::Cuda;
       MppiCudaTrajectoryBatchView device_batch;
       auto critic_data = buildMppiCriticData(
         candidates,
         obstacle_snapshot,
         planar,
-        &device_batch);
+        &device_batch,
+        use_gpu_zero_readback);
       MppiCriticResult critic_result;
       if(mppi_controller_.config().compute_backend ==
          MppiComputeBackend::Cuda)
@@ -4837,9 +4723,45 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
         }
         std::string critic_error;
         const auto & critic_config = mppi_critic_manager_.config();
+        MppiCudaDevicePostProcess post_process;
+        if(use_gpu_zero_readback){
+          post_process.enabled = true;
+          post_process.use_fp32_path_search = true;
+          post_process.bypass_target_valid = bypass_target.valid;
+          post_process.bypass_exit_observed = bypass_target.exit_observed;
+          post_process.bypass_entry_x = bypass_target.entry.x();
+          post_process.bypass_entry_y = bypass_target.entry.y();
+          post_process.bypass_entry_dir_x = bypass_target.entry_direction.x();
+          post_process.bypass_entry_dir_y = bypass_target.entry_direction.y();
+          post_process.bypass_exit_x = bypass_target.exit.x();
+          post_process.bypass_exit_y = bypass_target.exit.y();
+          post_process.bypass_exit_dir_x = bypass_target.exit_direction.x();
+          post_process.bypass_exit_dir_y = bypass_target.exit_direction.y();
+          post_process.bypass_body_radius = bypass_target.body_radius;
+          post_process.bypass_command_index =
+            mppi_config.shift_control_sequence &&
+            !candidates.empty() &&
+            candidates.front().controls.size() > 1 ? 1u : 0u;
+          post_process.goal_approach_active =
+            goal_approach_active && !mppi_directed_retreat_.active() &&
+            !mppi_controller_.reverseRecoveryActive();
+          if(post_process.goal_approach_active){
+            post_process.goal_approach_weight = goal_approach_weight;
+            post_process.goal_offset_map_x = goal_offset_map_xy.x();
+            post_process.goal_offset_map_y = goal_offset_map_xy.y();
+            post_process.goal_tolerance = xy_goal_tolerance_;
+            const Eigen::Matrix2d planner_xy_from_plane =
+              planar->frame.planner_to_base.linear().topLeftCorner<2, 2>();
+            post_process.planner_xy_from_plane[0] = planner_xy_from_plane(0, 0);
+            post_process.planner_xy_from_plane[1] = planner_xy_from_plane(0, 1);
+            post_process.planner_xy_from_plane[2] = planner_xy_from_plane(1, 0);
+            post_process.planner_xy_from_plane[3] = planner_xy_from_plane(1, 1);
+          }
+        }
         const bool scored = planar != nullptr ?
           mppi_cuda_critics_->scoreDevice(
-          critic_config, critic_data, device_batch, critic_result, critic_error) :
+          critic_config, critic_data, device_batch, critic_result, critic_error,
+          use_gpu_zero_readback ? &post_process : nullptr) :
           mppi_cuda_critics_->score(
           critic_config, critic_data, critic_result, critic_error);
         if(!scored)
@@ -4853,8 +4775,9 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
       else{
         critic_result = mppi_critic_manager_.score(critic_data);
       }
-      mppi_scored_trajectories = critic_data.trajectories.size();
-      mppi_scored_points = 0;
+      mppi_scored_trajectories = use_gpu_zero_readback ?
+        candidates.size() : critic_data.trajectories.size();
+      mppi_scored_points = use_gpu_zero_readback ? device_batch.point_count : 0u;
       mppi_finite_clearance_points = 0;
       mppi_collision_trajectories = 0;
       mppi_valid_scores = 0;
@@ -4899,47 +4822,49 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
       mppi_clearance_node_checks += critic_data.obstacle_clearance_node_checks;
       mppi_clearance_candidate_checks += critic_data.obstacle_clearance_point_checks;
 
-      const double robot_x = planar != nullptr ? 0.0 :
-        trans_gbl2b_.transform.translation.x;
-      const double robot_y = planar != nullptr ? 0.0 :
-        trans_gbl2b_.transform.translation.y;
-      const double robot_yaw = planar != nullptr ? 0.0 : getRobotYaw();
-      const double clearance_cap =
-        std::max(0.0, mppi_critic_manager_.config().obstacles.inflation_radius);
-      for(const auto & trajectory : critic_data.trajectories){
-        bool trajectory_collides = false;
-        for(const auto & point : trajectory.points){
-          ++mppi_scored_points;
-          if(point.in_collision){
-            trajectory_collides = true;
-          }
-          if(std::isfinite(point.obstacle_clearance)){
-            ++mppi_finite_clearance_points;
-            mppi_min_clearance = std::min(mppi_min_clearance, point.obstacle_clearance);
-            ++mppi_clear_evaluated_points;
-            mppi_clear_sum += point.obstacle_clearance;
-            if(clearance_cap > 0.0 && point.obstacle_clearance >= clearance_cap - 1e-9){
-              ++mppi_clear_capped_points;
+      if(!use_gpu_zero_readback){
+        const double robot_x = planar != nullptr ? 0.0 :
+          trans_gbl2b_.transform.translation.x;
+        const double robot_y = planar != nullptr ? 0.0 :
+          trans_gbl2b_.transform.translation.y;
+        const double robot_yaw = planar != nullptr ? 0.0 : getRobotYaw();
+        const double clearance_cap =
+          std::max(0.0, mppi_critic_manager_.config().obstacles.inflation_radius);
+        for(const auto & trajectory : critic_data.trajectories){
+          bool trajectory_collides = false;
+          for(const auto & point : trajectory.points){
+            ++mppi_scored_points;
+            if(point.in_collision){
+              trajectory_collides = true;
+            }
+            if(std::isfinite(point.obstacle_clearance)){
+              ++mppi_finite_clearance_points;
+              mppi_min_clearance = std::min(mppi_min_clearance, point.obstacle_clearance);
+              ++mppi_clear_evaluated_points;
+              mppi_clear_sum += point.obstacle_clearance;
+              if(clearance_cap > 0.0 && point.obstacle_clearance >= clearance_cap - 1e-9){
+                ++mppi_clear_capped_points;
+              }
             }
           }
-        }
-        if(trajectory_collides){
-          ++mppi_collision_trajectories;
-        }
-        else if(!trajectory.points.empty()){
-          const auto & end = trajectory.points.back();
-          const double dx = end.x - robot_x;
-          const double dy = end.y - robot_y;
-          const double along = std::cos(robot_yaw) * dx + std::sin(robot_yaw) * dy;
-          const double lateral = -std::sin(robot_yaw) * dx + std::cos(robot_yaw) * dy;
-          mppi_end_along_max = std::max(mppi_end_along_max, along);
-          mppi_end_lateral_min = std::min(mppi_end_lateral_min, lateral);
-          mppi_end_lateral_max = std::max(mppi_end_lateral_max, lateral);
-        }
-        mppi_probe_points += trajectory.probe_points.size();
-        if(trajectory.probe_first_block_m >= 0.0){
-          mppi_probe_block_m = std::min(
-            mppi_probe_block_m, trajectory.probe_first_block_m);
+          if(trajectory_collides){
+            ++mppi_collision_trajectories;
+          }
+          else if(!trajectory.points.empty()){
+            const auto & end = trajectory.points.back();
+            const double dx = end.x - robot_x;
+            const double dy = end.y - robot_y;
+            const double along = std::cos(robot_yaw) * dx + std::sin(robot_yaw) * dy;
+            const double lateral = -std::sin(robot_yaw) * dx + std::cos(robot_yaw) * dy;
+            mppi_end_along_max = std::max(mppi_end_along_max, along);
+            mppi_end_lateral_min = std::min(mppi_end_lateral_min, lateral);
+            mppi_end_lateral_max = std::max(mppi_end_lateral_max, lateral);
+          }
+          mppi_probe_points += trajectory.probe_points.size();
+          if(trajectory.probe_first_block_m >= 0.0){
+            mppi_probe_block_m = std::min(
+              mppi_probe_block_m, trajectory.probe_first_block_m);
+          }
         }
       }
 
@@ -4972,7 +4897,37 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
         }
       }
 
-      annotateMppiCandidateMetadata(critic_data, &critic_result);
+      if(!use_gpu_zero_readback){
+        annotateMppiCandidateMetadata(critic_data, &critic_result);
+        if(bypass_target.valid){
+          for(std::size_t i = 0; i < critic_result.scores.size(); ++i){
+            auto & score = critic_result.scores[i];
+            if(score.valid && score.collision_free && score.bypass_side != MppiBypassSide::Neutral){
+              score.bypass_progress = bypass_progress(critic_data.trajectories[i], score.bypass_side);
+            }
+          }
+        }
+        if(goal_approach_active && !mppi_directed_retreat_.active() &&
+          !mppi_controller_.reverseRecoveryActive())
+        {
+          for(std::size_t i = 0; i < critic_result.scores.size(); ++i){
+            auto & score = critic_result.scores[i];
+            const auto & trajectory = critic_data.trajectories[i];
+            if(!score.valid || !score.collision_free || trajectory.controls.empty() ||
+              trajectory.controls.back().vx < 0.0)
+            {
+              continue;
+            }
+            const double arrival_cost = goal_approach_weight * mppiPlanarGoalApproachDelayCost(
+              planar->frame, goal_offset_map_xy, xy_goal_tolerance_, trajectory.points,
+              std::max(0.02, mppi_config.model_dt));
+            score.cost += arrival_cost;
+            if(i < critic_result.term_costs.size()){
+              critic_result.term_costs[i].goal += arrival_cost;
+            }
+          }
+        }
+      }
 
       mppi_path_align_applied = critic_result.path_align_applied;
       mppi_path_align_skipped_blocked = critic_result.path_align_skipped_blocked;
@@ -4995,6 +4950,9 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
     };
 
   bool optimal_sequence_collision_free = false;
+  bool bypass_progress_rejected = false;
+  bool bypass_fallback_used = false;
+  MppiBypassProgress weighted_bypass_progress = MppiBypassProgress::None;
   bool has_optimal_collision_pose = false;
   double optimal_collision_x = 0.0;
   double optimal_collision_y = 0.0;
@@ -5002,7 +4960,22 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   std::size_t optimization_attempts = 0;
   constexpr std::size_t max_optimization_attempts = 2;
   const MppiAvoidanceState entry_avoidance_state = mppi_controller_.avoidanceState();
+  const auto check_sequence = [&](const MppiScoredTrajectory & trajectory) {
+      for(const auto & point : trajectory.points){
+        mppi_collision_node_checks += point.collision_node_checks;
+        mppi_collision_candidate_checks += point.collision_point_checks;
+        mppi_clearance_node_checks += point.clearance_node_checks;
+        mppi_clearance_candidate_checks += point.clearance_point_checks;
+      }
+      return isMppiTrajectoryCollisionFree(trajectory, false) &&
+        (mppi_cycle_speed_cap <= 0.0 || mppiSequenceRespectsSpeedCap(
+          trajectory.controls, measured_speed.vx, mppi_cycle_speed_cap,
+          mppi_config.shift_control_sequence, mppi_config.ax_min,
+          mppi_config.model_dt, mppi_config.controller_period, mppi_config.ax_max));
+    };
   for(; optimization_attempts < max_optimization_attempts; ++optimization_attempts){
+    bypass_progress_rejected = false;
+    weighted_bypass_progress = MppiBypassProgress::None;
     try{
     result = mppi_controller_.optimizeBatch(
       measured_speed,
@@ -5016,6 +4989,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
         context.left_detour = mppi_left_detour;
         context.right_detour = mppi_right_detour;
         context.detour_valid = mppi_detour_valid;
+        context.require_bypass_progress = bypass_target.valid;
         return context;
       },
       mppi_cycle_speed_cap,
@@ -5100,29 +5074,16 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
       obstacle_snapshot,
       true,
       planar);
-    for(const auto & point : optimal_scored_trajectory.points){
-      mppi_collision_node_checks += point.collision_node_checks;
-      mppi_collision_candidate_checks += point.collision_point_checks;
-      mppi_clearance_node_checks += point.clearance_node_checks;
-      mppi_clearance_candidate_checks += point.clearance_point_checks;
+    const bool require_progress = bypass_target.valid && !result.reverse_recovery_active &&
+      !result.reverse_motion_active && result.selected_bypass_side != MppiBypassSide::Neutral;
+    const bool weighted_safe = check_sequence(optimal_scored_trajectory);
+    if(require_progress && weighted_safe){
+      weighted_bypass_progress = bypass_progress(optimal_scored_trajectory, result.selected_bypass_side);
+      bypass_progress_rejected = weighted_bypass_progress == MppiBypassProgress::None;
     }
-    optimal_sequence_collision_free =
-      isMppiTrajectoryCollisionFree(optimal_scored_trajectory, false);
-    if(mppi_cycle_speed_cap > 0.0 &&
-       !mppiSequenceRespectsSpeedCap(
-         result.optimal_sequence,
-         measured_speed.vx,
-         mppi_cycle_speed_cap,
-         mppi_controller_.config().shift_control_sequence,
-         mppi_controller_.config().ax_min,
-         mppi_controller_.config().model_dt,
-         mppi_controller_.config().controller_period,
-         mppi_controller_.config().ax_max))
-    {
-      optimal_sequence_collision_free = false;
-    }
+    optimal_sequence_collision_free = weighted_safe && !bypass_progress_rejected;
     has_optimal_collision_pose = false;
-    if(!optimal_sequence_collision_free){
+    if(!weighted_safe){
       // Record where the averaged command actually hits, so the diagnostic
       // distinguishes a corner-cutting average from a speed-cap rejection.
       for(const auto & point : optimal_scored_trajectory.points){
@@ -5135,17 +5096,39 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
         }
       }
     }
+    if(!optimal_sequence_collision_free && require_progress && !result.bypass_fallback_sequence.empty()){
+      const auto fallback = buildMppiScoredTrajectory(
+        result.bypass_fallback_sequence, obstacle_snapshot, true, planar);
+      if(check_sequence(fallback) &&
+        bypass_progress(fallback, result.selected_bypass_side) != MppiBypassProgress::None &&
+        mppi_controller_.useValidatedBypassFallback(result))
+      {
+        bypass_fallback_used = true;
+        bypass_progress_rejected = false;
+        has_optimal_collision_pose = false;
+        optimal_sequence_collision_free = true;
+      }
+    }
     if(optimal_sequence_collision_free){
+      if(mppi_directed_retreat_.active() && !result.reverse_recovery_active){
+        mppi_directed_retreat_.reset();
+        mppi_retreat_anchor_valid_ = false;
+        RCLCPP_INFO(
+          this->get_logger().get_child(name_),
+          "MPPI directed retreat: early handoff to forward MPPI (cmd_vx=%.2f)",
+          result.command.vx);
+      }
       ++optimization_attempts;
       break;
     }
 
     RCLCPP_WARN_THROTTLE(
       this->get_logger().get_child(name_), *clock_, 2000,
-      "MPPI optimal trajectory validation failed: resetting control sequence and retrying, controller=%s, attempt=%zu/%zu",
+      "MPPI optimal trajectory validation failed: resetting control sequence and retrying, controller=%s, attempt=%zu/%zu, reason=%s",
       controller_name.c_str(),
       optimization_attempts + 1,
-      max_optimization_attempts);
+      max_optimization_attempts,
+      bypass_progress_rejected ? "bypass_no_progress" : "collision_or_speed_cap");
     mppi_controller_.resetControlSequenceForRetry(
       measured_speed, entry_avoidance_state);
   }
@@ -5208,12 +5191,89 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   {
     planar_stats = mppi_cuda_obstacles_->lastPlanarStats();
   }
-  RCLCPP_INFO_THROTTLE(
+  {
+    const auto timing_now = std::chrono::steady_clock::now();
+    const double mppi_total_ms = std::chrono::duration<double, std::milli>(
+      timing_now - mppi_cycle_start).count();
+    if(mppi_timing_window_.window_start == std::chrono::steady_clock::time_point{}){
+      mppi_timing_window_.window_start = timing_now;
+    }
+    mppi_timing_window_.total_ms.push_back(mppi_total_ms);
+    mppi_timing_window_.scoring_ms.push_back(mppi_scoring_ms);
+    if(mppi_plane_build_ms >= 0.0){
+      mppi_timing_window_.plane_build_ms.push_back(mppi_plane_build_ms);
+    }
+    if(planar_stats.rollout_ms >= 0.0){
+      mppi_timing_window_.rollout_ms.push_back(planar_stats.rollout_ms);
+    }
+    if(planar_stats.readback_ms >= 0.0){
+      mppi_timing_window_.readback_ms.push_back(planar_stats.readback_ms);
+    }
+    if(mppi_gpu_local_grid_shadow_){
+      const auto grid_status = mppi_gpu_local_grid_shadow_->status();
+      if(grid_status.frames_processed > 0){
+        mppi_timing_window_.gpu_grid_ms.push_back(grid_status.last_stats.total_ms);
+      }
+    }
+    const double window_sec = std::chrono::duration<double>(
+      timing_now - mppi_timing_window_.window_start).count();
+    if(window_sec >= 5.0 && !mppi_timing_window_.total_ms.empty()){
+      const auto quantile = [](std::vector<double> & values, const double q) -> double {
+        if(values.empty()){
+          return -1.0;
+        }
+        std::sort(values.begin(), values.end());
+        const std::size_t idx = std::min<std::size_t>(
+          values.size() - 1,
+          static_cast<std::size_t>(std::floor(q * static_cast<double>(values.size() - 1))));
+        return values[idx];
+      };
+      const double total_med = quantile(mppi_timing_window_.total_ms, 0.50);
+      const double total_p95 = quantile(mppi_timing_window_.total_ms, 0.95);
+      const double total_max = mppi_timing_window_.total_ms.back();
+      const double scoring_med = quantile(mppi_timing_window_.scoring_ms, 0.50);
+      const double scoring_p95 = quantile(mppi_timing_window_.scoring_ms, 0.95);
+      const double scoring_max = mppi_timing_window_.scoring_ms.back();
+      const double plane_med = quantile(mppi_timing_window_.plane_build_ms, 0.50);
+      const double plane_max = mppi_timing_window_.plane_build_ms.empty() ?
+        -1.0 : mppi_timing_window_.plane_build_ms.back();
+      const double rollout_med = quantile(mppi_timing_window_.rollout_ms, 0.50);
+      const double rollout_max = mppi_timing_window_.rollout_ms.empty() ?
+        -1.0 : mppi_timing_window_.rollout_ms.back();
+      const double readback_med = quantile(mppi_timing_window_.readback_ms, 0.50);
+      const double gpu_grid_med = quantile(mppi_timing_window_.gpu_grid_ms, 0.50);
+      const double gpu_grid_max = mppi_timing_window_.gpu_grid_ms.empty() ?
+        -1.0 : mppi_timing_window_.gpu_grid_ms.back();
+      RCLCPP_INFO(
+        this->get_logger().get_child(name_),
+        "MPPI timing (%.1fs, n=%zu, batch=%zux%zu): total=%.2f/%.2f/%.2fms (med/p95/max), scoring=%.2f/%.2f/%.2fms, plane_build=%.2f/%.2fms, rollout=%.2f/%.2fms, readback=%.2fms, gpu_grid=%.2f/%.2fms",
+        window_sec,
+        mppi_timing_window_.total_ms.size(),
+        mppi_controller_.config().batch_size,
+        mppi_controller_.config().time_steps,
+        total_med, total_p95, total_max,
+        scoring_med, scoring_p95, scoring_max,
+        plane_med, plane_max,
+        rollout_med, rollout_max,
+        readback_med,
+        gpu_grid_med, gpu_grid_max);
+      mppi_timing_window_.total_ms.clear();
+      mppi_timing_window_.scoring_ms.clear();
+      mppi_timing_window_.plane_build_ms.clear();
+      mppi_timing_window_.rollout_ms.clear();
+      mppi_timing_window_.readback_ms.clear();
+      mppi_timing_window_.gpu_grid_ms.clear();
+      mppi_timing_window_.window_start = timing_now;
+    }
+  }
+  RCLCPP_DEBUG_THROTTLE(
     this->get_logger().get_child(name_), *clock_, 2000,
     "MPPI debug: controller=%s, obstacle_points=%zu, scoring_ms=%.2f, trajectories=%zu, trajectory_points=%zu, %s, finite_clearances=%zu, min_clearance=%.3f, path_occupancy=%.3f, collision_trajectories=%zu, valid_scores=%zu, critic_fail=%d, rejected=%zu, best_cost=%.3f, best_vx=%.3f, best_wz=%.3f, prefilter_wz=%.3f, cmd_vx=%.3f, cmd_wz=%.3f, effective_samples=%.2f, weight_pos=%.3f, weight_neg=%.3f, weight_neutral=%.3f, structured=%zu, structured_weight=%.3f, selected_side=%s, best_side=%s, feasible_left=%zu, feasible_right=%zu, feasible_neutral=%zu, phase_compatible=%zu, side_failures=%zu, quality_advantage=%zu, best_left_cost=%.3f, best_right_cost=%.3f, avoidance_stage=%s, path_offset=%.3f, path_offset_valid=%d, preferred_side=%s, obstacle_offset=%.3f, lateral_profile_valid=%d, departure_offset=%.3f, best_sample=%zu, best_critic_cost=%.3f, best_energy=%.3f, optimal_valid=%d, attempts=%zu, allowed_max_speed=%.3f, lookahead_m=%.2f, end_along_max_m=%.2f, end_lat_spread_m=%.3f, clear_mean=%.3f, clear_capped=%zu/%zu, align_applied=%d, align_skip_blocked=%d, follow_applied=%d, follow_skip_blocked=%d, follow_target_m=%.2f, struct_free=%zu/%zu, struct_best_cost=%.2f, noise_best_cost=%.2f, guard_applied=%d, guard_removed=%zu, best_terms=obs:%.2f,align:%.2f,follow:%.2f,angle:%.2f,constr:%.2f,prefer:%.2f,goal:%.2f,term_sum:%.2f, probe_points=%zu, probe_block_m=%.2f, planar_grid_points=%zu, plane_build_ms=%.2f, planar_upload_ms=%.2f, planar_rollout_ms=%.2f, planar_cuda_grid_points=%zu, planar_grid_cells=%zu, "
     "planar_pose_kernel_ms=%.3f, planar_query_kernel_ms=%.3f, "
     "planar_probe_kernel_ms=%.3f, planar_readback_ms=%.3f, "
-    "planar_distance_field_build_ms=%.3f, planar_distance_field_cells=%zu",
+    "planar_distance_field_build_ms=%.3f, planar_distance_field_cells=%zu, "
+    "bypass_progress_guard=%d, bypass_weighted_progress=%d, bypass_fallback_used=%d, "
+    "goal_approach_active=%d, goal_approach_distance_m=%.3f",
     controller_name.c_str(),
     mppi_obstacle_points,
     mppi_scoring_ms,
@@ -5303,7 +5363,15 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
     planar_stats.probe_kernel_ms,
     planar_stats.readback_ms,
     planar_scene.distance_field_build_ms,
-    planar_scene.grid.distance_field.distances.size());
+    planar_scene.grid.distance_field.distances.empty() ?
+      (planar_scene.grid.distance_field.width *
+       planar_scene.grid.distance_field.height) :
+      planar_scene.grid.distance_field.distances.size(),
+    bypass_target.valid ? 1 : 0,
+    static_cast<int>(weighted_bypass_progress),
+    bypass_fallback_used ? 1 : 0,
+    goal_approach_active ? 1 : 0,
+    goal_approach_distance);
 
   maybeLogMppiBlockedDiagnostics(
     obstacle_snapshot, result, best_sample_command, mppi_lateral_profile,
@@ -5315,7 +5383,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   if(result.reverse_recovery_active || result.reverse_candidates_generated ||
      result.reverse_budget_exhausted)
   {
-    RCLCPP_WARN_THROTTLE(
+    RCLCPP_DEBUG_THROTTLE(
       this->get_logger().get_child(name_), *clock_, 2000,
       "MPPI reverse telemetry (distance cap removed): active=%d, motion=%d, generated=%d, used=%.3f, remaining=%.3f, exhausted=%d, cmd_vx=%.3f, cmd_wz=%.3f, measured_vx=%.3f",
       result.reverse_recovery_active ? 1 : 0,
@@ -5385,7 +5453,8 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
       measured_speed, entry_avoidance_state);
     RCLCPP_WARN_THROTTLE(
       this->get_logger().get_child(name_), *clock_, 2000,
-      "MPPI trigger: state=PATH_BLOCKED_REPLANNING, action=route_replan, reason=optimal_sequence_collision, controller=%s, route_version=%zu, goal_seq=%zu, source=%s, attempts=%zu",
+      "MPPI trigger: state=PATH_BLOCKED_REPLANNING, action=route_replan, reason=%s, controller=%s, route_version=%zu, goal_seq=%zu, source=%s, attempts=%zu",
+      bypass_progress_rejected ? "bypass_no_progress" : "optimal_sequence_collision",
       controller_name.c_str(),
       route_version_,
       goal_seq_,

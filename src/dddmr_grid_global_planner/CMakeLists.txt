@@ -99,6 +99,7 @@ if(NOT GRID_STANDALONE)
   find_package(nav_msgs REQUIRED)
   find_package(sensor_msgs REQUIRED)
   find_package(std_msgs REQUIRED)
+  find_package(diagnostic_msgs REQUIRED)
   find_package(visualization_msgs REQUIRED)
   find_package(tf2 REQUIRED)
   find_package(tf2_ros REQUIRED)
@@ -126,6 +127,7 @@ if(NOT GRID_STANDALONE)
     nav_msgs
     sensor_msgs
     std_msgs
+    diagnostic_msgs
     visualization_msgs
     tf2
     tf2_ros
@@ -151,7 +153,7 @@ if(NOT GRID_STANDALONE)
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:include>)
   target_compile_features(grid_ros PUBLIC cxx_std_17)
-  target_include_directories(grid_ros PUBLIC ${PCL_INCLUDE_DIRS})
+  target_include_directories(grid_ros PUBLIC ${PCL_INCLUDE_DIRS} ${dddmr_sys_core_INCLUDE_DIRS})
   target_link_libraries(
     grid_ros
     PUBLIC
