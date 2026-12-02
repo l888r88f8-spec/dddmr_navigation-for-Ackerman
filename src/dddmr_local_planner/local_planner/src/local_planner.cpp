@@ -679,12 +679,15 @@ void Local_Planner::initial(
   const std::string configured_global_frame =
     declare_or_get_string("global_frame", "map");
   const std::string shared_input_cloud_topic =
-    declare_or_get_string("input_cloud_topic", "/localization/current_lidar");
+    declare_or_get_string("input_cloud_topic", "localization/current_lidar");
   const std::string shared_preprocessed_topic =
-    declare_or_get_string("preprocessed_cloud_topic", "/local_grid/obstacle_cloud");
+    declare_or_get_string("preprocessed_cloud_topic", "local_grid/obstacle_cloud");
   mppi_obstacle_cloud_topic_ = shared_preprocessed_topic.empty() ?
-    std::string("/local_grid/obstacle_cloud") : shared_preprocessed_topic;
-  mppi_ground_cloud_topic_ = "/local_grid/ground_cloud";
+    std::string("local_grid/obstacle_cloud") : shared_preprocessed_topic;
+  const std::string shared_ground_topic =
+    declare_or_get_string("local_grid_ground_topic", "local_grid/ground_cloud");
+  mppi_ground_cloud_topic_ = shared_ground_topic.empty() ?
+    std::string("local_grid/ground_cloud") : shared_ground_topic;
   const double expected_sensor_time =
     std::max(0.05, declare_or_get_double("expected_sensor_time", 0.8));
   const double perception_window_size =
@@ -1038,17 +1041,17 @@ void Local_Planner::initial(
   pub_aggregate_observation_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("aggregated_pc", 1);  
   pub_prune_plan_ = this->create_publisher<nav_msgs::msg::Path>("prune_plan", 1);
   pub_route_sent_to_local_ =
-    this->create_publisher<nav_msgs::msg::Path>("/debug/route_sent_to_local", debug_path_qos);
+    this->create_publisher<nav_msgs::msg::Path>("debug/route_sent_to_local", debug_path_qos);
   pub_local_pruned_path_ =
-    this->create_publisher<nav_msgs::msg::Path>("/debug/local_pruned_path", debug_path_qos);
+    this->create_publisher<nav_msgs::msg::Path>("debug/local_pruned_path", debug_path_qos);
   pub_best_trajectory_path_ =
-    this->create_publisher<nav_msgs::msg::Path>("/debug/best_trajectory", debug_path_qos);
+    this->create_publisher<nav_msgs::msg::Path>("debug/best_trajectory", debug_path_qos);
   pub_best_trajectory_markers_ =
     this->create_publisher<visualization_msgs::msg::MarkerArray>(
-    "/debug/best_trajectory_markers", debug_path_qos);
+    "debug/best_trajectory_markers", debug_path_qos);
   pub_best_trajectory_probe_pose_ =
     this->create_publisher<geometry_msgs::msg::PoseArray>(
-    "/best_trajectory_probe", debug_path_qos);
+    "best_trajectory_probe", debug_path_qos);
   pub_accepted_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("accepted_trajectory", 1);
   pub_best_trajectory_pose_ = this->create_publisher<geometry_msgs::msg::PoseArray>("best_trajectory", 2);
   pub_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("trajectory", 2);

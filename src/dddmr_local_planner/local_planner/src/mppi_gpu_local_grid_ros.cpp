@@ -268,9 +268,9 @@ MppiGpuLocalGridRosAdapter::MppiGpuLocalGridRosAdapter(
     rclcpp::SensorDataQoS().keep_last(1);
 
   const std::string ground_topic = config_.ground_cloud_topic.empty() ?
-    std::string("/local_grid/ground_cloud") : config_.ground_cloud_topic;
+    std::string("local_grid/ground_cloud") : config_.ground_cloud_topic;
   const std::string obstacle_topic = config_.obstacle_cloud_topic.empty() ?
-    std::string("/local_grid/obstacle_cloud") : config_.obstacle_cloud_topic;
+    std::string("local_grid/obstacle_cloud") : config_.obstacle_cloud_topic;
   pub_ground_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(
     ground_topic, 2);
   pub_obstacle_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(

@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -16,18 +17,95 @@ from launch_ros.parameter_descriptions import ParameterValue
 import yaml
 
 
-def configure_vehicle(context, config_path):
-    robot = LaunchConfiguration('robot').perform(context)
-    if robot == 'configured':
+_NAMESPACE_SEGMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+
+def normalize_namespace(raw):
+    stripped = (raw or '').strip('/')
+    if not stripped:
+        if raw:
+            raise ValueError(
+                f"Invalid robot namespace {raw!r}: expected empty or a single ROS name segment "
+                "such as 'diff_drive' or 'ackermann'."
+            )
+        return ''
+    if not _NAMESPACE_SEGMENT_RE.fullmatch(stripped):
+        raise ValueError(
+            f"Invalid robot namespace {raw!r}: expected a single ROS name segment "
+            "such as 'diff_drive' or 'ackermann'."
+        )
+    return stripped
+
+
+def _merge_nested_dict(target, overrides):
+    for parameter, value in overrides.items():
+        if isinstance(value, dict):
+            _merge_nested_dict(target.setdefault(parameter, {}), value)
+        else:
+            target[parameter] = value
+
+
+def configure_vehicle(context, config_path, pcl_config_path=None):
+    ns = normalize_namespace(context.launch_configurations.get('namespace', ''))
+    robot = context.launch_configurations.get('robot', 'configured')
+    vehicle_names = ('diff_drive', 'ackermann')
+    if ns in vehicle_names:
+        if robot not in ('configured', ns):
+            raise ValueError(f'Robot {robot!r} does not match namespace {ns!r}.')
+        robot = ns
+    raw_route_backend = context.launch_configurations.get('raw_route_backend', 'auto')
+    if robot == 'configured' and raw_route_backend == 'auto' and ns == '':
         return []
 
     settings = yaml.safe_load(Path(config_path.perform(context)).read_text(encoding='utf-8'))
-    settings['/**']['ros__parameters'].update({
-        'robot_base_frame': f'{robot}/base_link',
-        'sensor_frame': f'{robot}/lidar_link',
-        'odom_topic': f'/{robot}/odom',
-        'cmd_vel_topic': f'/{robot}/cmd_vel',
-    })
+    planner = LaunchConfiguration('planner').perform(context)
+    global_section = 'grid_global_planner' if planner == 'grid' else 'global_planner'
+
+    if robot != 'configured':
+        settings['/**']['ros__parameters'].update({
+            'robot_base_frame': f'{robot}/base_link',
+            'sensor_frame': f'{robot}/lidar_link',
+            'odom_topic': f'/{robot}/odom',
+            'cmd_vel_topic': f'/{robot}/cmd_vel',
+        })
+        profiles_path = Path(config_path.perform(context)).with_name('mppi_vehicle_profiles.yaml')
+        profile = yaml.safe_load(profiles_path.read_text(encoding='utf-8'))[robot]
+
+        global_overrides = profile.get('global_planner', {})
+        if global_overrides:
+            _merge_nested_dict(settings[global_section]['ros__parameters'], global_overrides)
+
+        mppi_profile = profile['mppi']
+        mppi = settings['local_planner']['ros__parameters']['mppi']
+        for overrides in (mppi_profile['common'], mppi_profile.get(planner, {})):
+            _merge_nested_dict(mppi, overrides)
+
+    if raw_route_backend != 'auto':
+        settings[global_section]['ros__parameters']['raw_route_backend'] = raw_route_backend
+
+    if ns:
+        settings['/**']['ros__parameters'].update({
+            'input_cloud_topic': f'/{ns}/localization/current_lidar',
+            'preprocessed_cloud_topic': f'/{ns}/local_grid/obstacle_cloud',
+            'local_grid_ground_topic': f'/{ns}/local_grid/ground_cloud',
+            'external_obstacle_cloud_topic': f'/{ns}/coop/external_obstacles',
+            'map_topic': 'mapcloud',
+            'ground_topic': 'mapground',
+        })
+        if pcl_config_path is not None and Path(pcl_config_path).is_file():
+            pcl_settings = yaml.safe_load(Path(pcl_config_path).read_text(encoding='utf-8')) or {}
+            pcl_params = pcl_settings.get('pcl_publisher', {}).get('ros__parameters', {})
+            target_pcl = settings.setdefault('pcl_publisher', {'ros__parameters': {}})
+            _merge_nested_dict(target_pcl.setdefault('ros__parameters', {}), pcl_params)
+
+        scoped = {}
+        for key, value in settings.items():
+            if key == '/**':
+                scoped[key] = value
+            else:
+                scoped[f'/{ns}/{key.lstrip("/")}'] = value
+        settings = scoped
+
     directory = tempfile.TemporaryDirectory(prefix='dddmr_navigation_')
     rewritten_config = Path(directory.name) / 'navigation.yaml'
     rewritten_config.write_text(yaml.safe_dump(settings), encoding='utf-8')
@@ -35,10 +113,13 @@ def configure_vehicle(context, config_path):
     def remove_config(_context):
         directory.cleanup()
 
-    return [
+    actions = [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=remove_config)])),
         SetLaunchConfiguration('active_navigation_config', str(rewritten_config)),
     ]
+    if ns:
+        actions.append(SetLaunchConfiguration('active_namespace', ns))
+    return actions
 
 
 def generate_launch_description():
@@ -72,13 +153,38 @@ def generate_launch_description():
     ])
     active_localization_config = LaunchConfiguration(
         'active_navigation_config', default=default_localization_config)
+    active_namespace = LaunchConfiguration(
+        'active_namespace',
+        default=LaunchConfiguration('namespace', default=''),
+    )
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'namespace',
+            default_value='',
+            description=(
+                'Optional single-segment robot namespace (e.g. diff_drive or ackermann); '
+                'a vehicle namespace selects its matching vehicle profile; empty preserves '
+                'the root namespace.'
+            ),
+        ),
         DeclareLaunchArgument(
             'robot',
             default_value='configured',
             choices=('configured', 'diff_drive', 'ackermann'),
-            description='Select vehicle TF frames and chassis topics, or keep YAML values.',
+            description=(
+                'Select vehicle TF frames, chassis topics, global search backend '
+                'and MPPI parameters, or keep YAML values.'
+            ),
+        ),
+        DeclareLaunchArgument(
+            'raw_route_backend',
+            default_value='auto',
+            choices=('auto', 'graph_a_star', 'hybrid_a_star'),
+            description=(
+                'Global search backend override: auto uses the vehicle profile '
+                '(ackermann->hybrid_a_star, diff_drive->graph_a_star) or YAML default.'
+            ),
         ),
         DeclareLaunchArgument(
             'planner',
@@ -119,10 +225,14 @@ def generate_launch_description():
             description='Optional command prefix for the selected planner, e.g. gdb.',
         ),
         SetEnvironmentVariable('RCUTILS_COLORIZED_OUTPUT', '1'),
-        OpaqueFunction(function=configure_vehicle, args=[default_localization_config]),
+        OpaqueFunction(
+            function=configure_vehicle,
+            args=[default_localization_config, pcl_publisher_config],
+        ),
         Node(
             package='mcl_3dl',
             executable='pcl_publisher',
+            namespace=active_namespace,
             output='screen',
             respawn=False,
             emulate_tty=True,
@@ -140,6 +250,7 @@ def generate_launch_description():
         Node(
             package='mcl_3dl',
             executable='pcl_publisher',
+            namespace=active_namespace,
             output='screen',
             respawn=False,
             emulate_tty=True,
@@ -158,6 +269,7 @@ def generate_launch_description():
         Node(
             package='global_planner',
             executable='global_planner_node',
+            namespace=active_namespace,
             output='screen',
             respawn=False,
             emulate_tty=True,
@@ -168,17 +280,27 @@ def generate_launch_description():
         Node(
             package='grid_global_planner',
             executable='grid_global_planner_perception_node',
+            namespace=active_namespace,
             output='screen',
             respawn=False,
             emulate_tty=True,
             prefix=global_planner_prefix,
             condition=LaunchConfigurationEquals('planner', 'grid'),
-            remappings=[('/grid_global_planner/path', '/global_path')],
+            remappings=[(
+                PythonExpression([
+                    "'grid_global_planner/path' if '", active_namespace,
+                    "' else '/grid_global_planner/path'",
+                ]),
+                PythonExpression([
+                    "'global_path' if '", active_namespace, "' else '/global_path'",
+                ]),
+            )],
             parameters=[active_localization_config, {'use_sim_time': use_sim}],
         ),
         Node(
             package='p2p_move_base',
             executable='p2p_move_base_node',
+            namespace=active_namespace,
             output='screen',
             respawn=False,
             emulate_tty=True,
@@ -187,6 +309,7 @@ def generate_launch_description():
         Node(
             package='p2p_move_base',
             executable='clicked2goal.py',
+            namespace=active_namespace,
             output='screen',
             respawn=False,
             emulate_tty=True,

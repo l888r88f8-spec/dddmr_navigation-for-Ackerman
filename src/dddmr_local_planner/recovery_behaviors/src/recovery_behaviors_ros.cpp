@@ -132,7 +132,7 @@ void Recovery_Behaviors_ROS::initial(){
   action_server_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   this->action_server_recovery_behaviors_ = rclcpp_action::create_server<dddmr_sys_core::action::RecoveryBehaviors>(
     this,
-    "/recovery_behaviors",
+    "recovery_behaviors",
     std::bind(&Recovery_Behaviors_ROS::handle_goal, this, std::placeholders::_1, std::placeholders::_2),
     std::bind(&Recovery_Behaviors_ROS::handle_cancel, this, std::placeholders::_1),
     std::bind(&Recovery_Behaviors_ROS::handle_accepted, this, std::placeholders::_1),

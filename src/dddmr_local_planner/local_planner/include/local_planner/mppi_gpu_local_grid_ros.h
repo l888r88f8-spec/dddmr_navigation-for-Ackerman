@@ -23,10 +23,10 @@ namespace local_planner
 struct MppiGpuLocalGridRosConfig
 {
   bool shadow_enabled = false;
-  std::string cloud_topic = "/localization/current_lidar";
+  std::string cloud_topic = "localization/current_lidar";
   std::string cloud_qos = "sensor_data";
-  std::string obstacle_cloud_topic = "/local_grid/obstacle_cloud";
-  std::string ground_cloud_topic = "/local_grid/ground_cloud";
+  std::string obstacle_cloud_topic = "local_grid/obstacle_cloud";
+  std::string ground_cloud_topic = "local_grid/ground_cloud";
   std::string map_frame = "map";
   std::string base_frame = "base_link";
   std::string sensor_frame = "hesai_lidar";

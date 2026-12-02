@@ -265,7 +265,7 @@ void P2PMoveBase::initial(
   //@Create action server
   action_server_p2p_move_base_ = rclcpp_action::create_server<dddmr_sys_core::action::PToPMoveBase>(
     this,
-    "/p2p_move_base",
+    "p2p_move_base",
     std::bind(&P2PMoveBase::handle_goal, this, std::placeholders::_1, std::placeholders::_2),
     std::bind(&P2PMoveBase::handle_cancel, this, std::placeholders::_1),
     std::bind(&P2PMoveBase::handle_accepted, this, std::placeholders::_1),

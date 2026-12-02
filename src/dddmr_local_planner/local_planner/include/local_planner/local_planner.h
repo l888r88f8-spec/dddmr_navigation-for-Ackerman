@@ -167,8 +167,8 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
         mppi_gpu_local_grid_shadow_;
       std::string mppi_cpu_cloud_topic_;
       std::string mppi_cpu_cloud_qos_{"sensor_data"};
-      std::string mppi_obstacle_cloud_topic_{"/local_grid/obstacle_cloud"};
-      std::string mppi_ground_cloud_topic_{"/local_grid/ground_cloud"};
+      std::string mppi_obstacle_cloud_topic_{"local_grid/obstacle_cloud"};
+      std::string mppi_ground_cloud_topic_{"local_grid/ground_cloud"};
       double mppi_cpu_cloud_max_age_sec_{0.8};
       double mppi_cpu_cloud_max_range_{10.0};
       rclcpp::CallbackGroup::SharedPtr mppi_cpu_cloud_callback_group_;

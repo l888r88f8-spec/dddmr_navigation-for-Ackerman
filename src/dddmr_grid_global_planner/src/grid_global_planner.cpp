@@ -52,7 +52,7 @@ namespace
 // The unified action name is intentionally not configurable: p2p_move_base
 // keeps route_action_name: get_plan, so the provider and client contract must
 // stay identical to the legacy planner.
-constexpr char kActionName[] = "/get_plan";
+constexpr char kActionName[] = "get_plan";
 
 // Every startup resolution/vehicle/search/observation-profile parameter is
 // declared read-only. ROS then rejects a runtime override instead of accepting
@@ -1683,7 +1683,7 @@ void GridGlobalPlanner::LoadRosAndDiagnosticConfiguration()
   config_.metrics_topic =
     GetStringParameter("ros.metrics_topic", "~/metrics");
   config_.planner_stage_topic = GetStringParameter(
-    "ros.planner_stage_topic", "/debug/planner_route_request_stage");
+    "ros.planner_stage_topic", "debug/planner_route_request_stage");
   config_.detailed_query_timing =
     GetBoolParameter("diagnostics.detailed_query_timing", false);
 }

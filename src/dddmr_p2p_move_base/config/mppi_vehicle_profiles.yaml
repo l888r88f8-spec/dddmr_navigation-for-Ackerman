@@ -1,0 +1,50 @@
+# 车型规划策略配置
+# 由 p2p_move_base_navigation.launch.py 与 p2p_move_base_exploration.launch.py
+# 按 robot:=ackermann|diff_drive 加载：
+# - global_planner: 按车型切换全局搜索后端（grid_global_planner / global_planner）
+# - mppi: 按车型与场景（grid / original / exploration）切换局部 MPPI 运动学模型及采样参数
+
+ackermann:
+  global_planner:
+    raw_route_backend: "hybrid_a_star"
+  mppi:
+    common:
+      motion_model: "ackermann"
+      vx_min: 0.05
+      wz_max: 0.526
+      structured_min_vx: 0.20
+    grid:
+      vx_max: 2.0
+      wz_std: 0.18
+      GoalCritic:
+        threshold_to_consider: 0.3
+    original:
+      vx_max: 1.0
+      wz_std: 0.08
+      GoalCritic:
+        threshold_to_consider: 0.5
+    exploration:
+      vx_max: 1.0
+      wz_std: 0.08
+      GoalCritic:
+        threshold_to_consider: 0.5
+
+diff_drive:
+  global_planner:
+    raw_route_backend: "graph_a_star"
+  mppi:
+    common:
+      motion_model: "diff_drive"
+      vx_min: 0.0
+      wz_max: 1.2
+      wz_std: 0.40
+      structured_min_vx: 0.40
+      GoalCritic:
+        # Include the final reference segment when it still contains points behind the robot.
+        threshold_to_consider: 1.2
+    grid:
+      vx_max: 1.5
+    original:
+      vx_max: 1.0
+    exploration:
+      vx_max: 1.5

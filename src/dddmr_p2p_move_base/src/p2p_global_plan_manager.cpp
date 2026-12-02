@@ -204,7 +204,7 @@ void P2PGlobalPlanManager::initial(){
       this,
       route_action_name_, global_planner_client_group_);
   planner_route_request_diag_sub_ = this->create_subscription<std_msgs::msg::String>(
-    "/debug/planner_route_request_stage",
+    "debug/planner_route_request_stage",
     rclcpp::QoS(rclcpp::KeepLast(50)).reliable(),
     std::bind(&P2PGlobalPlanManager::planner_route_request_diag_callback, this, std::placeholders::_1));
   

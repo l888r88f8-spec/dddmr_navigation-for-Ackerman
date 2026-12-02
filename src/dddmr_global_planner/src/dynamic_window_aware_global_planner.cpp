@@ -267,7 +267,7 @@ void DWA_GlobalPlanner::initial(
 
   pub_path_ = this->create_publisher<nav_msgs::msg::Path>("awared_global_path", 1);
   pub_raw_route_path_ = this->create_publisher<nav_msgs::msg::Path>(
-    "/debug/raw_route_path",
+    "debug/raw_route_path",
     rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
 
   action_server_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -282,7 +282,7 @@ void DWA_GlobalPlanner::initial(
 
   this->action_server_global_planner_ = rclcpp_action::create_server<dddmr_sys_core::action::GetPlan>(
     this,
-    "/get_dwa_plan",
+    "get_dwa_plan",
     std::bind(&DWA_GlobalPlanner::handle_goal, this, std::placeholders::_1, std::placeholders::_2),
     std::bind(&DWA_GlobalPlanner::handle_cancel, this, std::placeholders::_1),
     std::bind(&DWA_GlobalPlanner::handle_accepted, this, std::placeholders::_1),

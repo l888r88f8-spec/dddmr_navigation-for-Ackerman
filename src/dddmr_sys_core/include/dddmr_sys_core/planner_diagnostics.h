@@ -26,7 +26,7 @@ public:
   PlannerDiagnostics(rclcpp::Node & node, std::string backend)
   : node_(node), backend_(std::move(backend)),
     publisher_(node.create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
-        "/navigation/planner_readiness", rclcpp::QoS(1).reliable().durability_volatile()))
+        "navigation/planner_readiness", rclcpp::QoS(1).reliable().durability_volatile()))
   {}
 
   void publish(bool ready, const PlannerDiagnosticReason & reason)

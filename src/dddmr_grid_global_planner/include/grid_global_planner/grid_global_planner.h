@@ -236,7 +236,7 @@ private:
     std::string wheel_debug_topic{"~/wheel_support"};
     std::string metrics_topic{"~/metrics"};
     std::string planner_stage_topic{
-      "/debug/planner_route_request_stage"};
+      "debug/planner_route_request_stage"};
     // Per-query latency histograms are OFF by default. Counts and phase totals
     // remain available; enabling this only adds detailed timing fields.
     bool detailed_query_timing{false};

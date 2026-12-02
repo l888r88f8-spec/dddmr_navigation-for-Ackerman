@@ -444,13 +444,13 @@ void GlobalPlanner::initial(const std::shared_ptr<perception_3d::Perception3D_RO
   
   pub_path_ = this->create_publisher<nav_msgs::msg::Path>("global_path", 1);
   pub_raw_route_path_ = this->create_publisher<nav_msgs::msg::Path>(
-    "/debug/raw_route_path",
+    "debug/raw_route_path",
     rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
   pub_frozen_route_path_ = this->create_publisher<nav_msgs::msg::Path>(
-    "/debug/frozen_route_path",
+    "debug/frozen_route_path",
     rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
   pub_route_request_stage_ = this->create_publisher<std_msgs::msg::String>(
-    "/debug/planner_route_request_stage",
+    "debug/planner_route_request_stage",
     rclcpp::QoS(rclcpp::KeepLast(20)).reliable());
   planner_diagnostics_ = std::make_unique<dddmr_sys_core::PlannerDiagnostics>(*this, "original");
   pub_static_graph_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("static_graph", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable());
@@ -459,7 +459,7 @@ void GlobalPlanner::initial(const std::shared_ptr<perception_3d::Perception3D_RO
   //@Create action server
   this->action_server_global_planner_ = rclcpp_action::create_server<dddmr_sys_core::action::GetPlan>(
     this,
-    "/get_plan",
+    "get_plan",
     std::bind(&GlobalPlanner::handle_goal, this, std::placeholders::_1, std::placeholders::_2),
     std::bind(&GlobalPlanner::handle_cancel, this, std::placeholders::_1),
     std::bind(&GlobalPlanner::handle_accepted, this, std::placeholders::_1),
