@@ -32,6 +32,7 @@
 #include <trajectory_generators/cuboid_parameter_utils.h>
 
 #include <algorithm>
+#include <pcl/common/common.h>
 
 PLUGINLIB_EXPORT_CLASS(trajectory_generators::AckermannSimpleTrajectoryGeneratorTheory, trajectory_generators::TrajectoryGeneratorTheory)
 

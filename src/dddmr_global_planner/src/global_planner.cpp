@@ -29,6 +29,7 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include <global_planner/global_planner.h>
+#include <cstdint>
 
 #include <algorithm>
 #include <chrono>

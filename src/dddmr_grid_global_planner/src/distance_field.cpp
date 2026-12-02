@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/distance_field.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>

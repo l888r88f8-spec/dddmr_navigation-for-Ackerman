@@ -6,7 +6,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/header.hpp>
-#include <tf2_ros/buffer.h>
+#include <tf2_ros/buffer.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -23,7 +23,7 @@ namespace local_planner
 struct MppiGpuLocalGridRosConfig
 {
   bool shadow_enabled = false;
-  std::string cloud_topic = "/lio_sam/localization/current_lidar";
+  std::string cloud_topic = "/localization/current_lidar";
   std::string cloud_qos = "sensor_data";
   std::string obstacle_cloud_topic = "/local_grid/obstacle_cloud";
   std::string ground_cloud_topic = "/local_grid/ground_cloud";

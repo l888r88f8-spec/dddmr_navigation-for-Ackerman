@@ -27,6 +27,7 @@ find_package(pluginlib REQUIRED)
 find_package(pcl_conversions REQUIRED)
 
 find_package(PCL REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(perception_3d REQUIRED)
 find_package(dddmr_sys_core REQUIRED)
 
@@ -58,6 +59,7 @@ include_directories(
   include
   ${dddmr_sys_core_INCLUDE_DIRS}
   ${PCL_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIRS}
 )
 
 # a_star_on_graph

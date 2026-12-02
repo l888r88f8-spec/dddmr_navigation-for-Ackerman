@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/static_map_input.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>

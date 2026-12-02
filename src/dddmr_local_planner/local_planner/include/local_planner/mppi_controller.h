@@ -29,6 +29,19 @@ const char * toString(MppiComputeBackend backend);
 bool parseMppiComputeBackend(
   const std::string & value, MppiComputeBackend & backend);
 
+enum class MppiMotionModel : int
+{
+  Ackermann = 0,
+  DiffDrive = 1
+};
+
+const char * toString(MppiMotionModel model);
+
+// Strict, case-sensitive parameter parser: only "ackermann" and "diff_drive"
+// are accepted. Unknown values must be rejected by callers.
+bool parseMppiMotionModel(
+  const std::string & value, MppiMotionModel & model);
+
 struct MppiControl
 {
   double vx = 0.0;
@@ -89,6 +102,7 @@ struct MppiConfig
   // with backend_error when no usable device exists; it never silently falls
   // back to the CPU implementation.
   MppiComputeBackend compute_backend = MppiComputeBackend::Cpu;
+  MppiMotionModel motion_model = MppiMotionModel::Ackermann;
   std::uint32_t seed = 7;
 };
 
@@ -349,6 +363,7 @@ private:
   void regenerateNoise();
   double clamp(double value, double low, double high) const;
   double ackermannWzLimit(double vx) const;
+  double yawRateLimit(double vx) const;
   MppiAvoidanceStage advanceAvoidanceStage(
     MppiAvoidanceStage current,
     MppiBypassSide latched_side,

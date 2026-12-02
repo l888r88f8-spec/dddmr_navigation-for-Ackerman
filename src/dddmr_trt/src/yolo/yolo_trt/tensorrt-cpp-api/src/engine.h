@@ -2,7 +2,10 @@
 
 #include "NvInfer.h"
 #include "NvOnnxParser.h"
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <fstream>

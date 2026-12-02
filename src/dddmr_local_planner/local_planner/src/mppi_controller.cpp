@@ -1,4 +1,6 @@
 #include "local_planner/mppi_controller.h"
+#include <array>
+#include <limits>
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +40,25 @@ bool parseMppiComputeBackend(
   }
   if(value == "cuda"){
     backend = MppiComputeBackend::Cuda;
+    return true;
+  }
+  return false;
+}
+
+const char * toString(const MppiMotionModel model)
+{
+  return model == MppiMotionModel::DiffDrive ? "diff_drive" : "ackermann";
+}
+
+bool parseMppiMotionModel(
+  const std::string & value, MppiMotionModel & model)
+{
+  if(value == "ackermann"){
+    model = MppiMotionModel::Ackermann;
+    return true;
+  }
+  if(value == "diff_drive"){
+    model = MppiMotionModel::DiffDrive;
     return true;
   }
   return false;
@@ -592,6 +613,7 @@ MppiResult MppiController::optimizeBatchImpl(
           params.structured_min_vx = config_.structured_min_vx;
           params.shift_control_sequence = config_.shift_control_sequence;
           params.use_debug_noise = use_debug_noise_for_test_;
+          params.motion_model = config_.motion_model;
           params.bypass_side = generation_bypass_side;
           params.avoidance_stage = generation_avoidance_stage;
           params.seed = config_.seed;
@@ -1057,8 +1079,10 @@ void MppiController::normalizeConfig()
   config_.controller_period = std::max(1e-3, config_.controller_period);
   config_.temperature = std::max(1e-6, config_.temperature);
   config_.bypass_detour_weight = std::max(0.0, config_.bypass_detour_weight);
-  config_.wheelbase = std::max(1e-6, config_.wheelbase);
-  config_.max_steer = std::max(1e-6, std::fabs(config_.max_steer));
+  if(config_.motion_model == MppiMotionModel::Ackermann){
+    config_.wheelbase = std::max(1e-6, config_.wheelbase);
+    config_.max_steer = std::max(1e-6, std::fabs(config_.max_steer));
+  }
   config_.vx_max = std::max(config_.vx_min, config_.vx_max);
   config_.reverse_max_speed = std::max(0.0, config_.reverse_max_speed);
   config_.reverse_bypass_max_speed = std::max(0.0, config_.reverse_bypass_max_speed);
@@ -1120,6 +1144,14 @@ double MppiController::ackermannWzLimit(const double vx) const
 {
   const double steering_limit = std::fabs(vx) * std::tan(config_.max_steer) / config_.wheelbase;
   return std::min(config_.wz_max, steering_limit);
+}
+
+double MppiController::yawRateLimit(const double vx) const
+{
+  if(config_.motion_model == MppiMotionModel::DiffDrive){
+    return config_.wz_max;
+  }
+  return ackermannWzLimit(vx);
 }
 
 MppiAvoidanceStage MppiController::advanceAvoidanceStage(
@@ -1194,9 +1226,9 @@ MppiControl MppiController::constrainControl(
     constrained.vx, std::min(bounded_low, bounded_high),
     std::max(bounded_low, bounded_high));
 
-  // ackermannWzLimit() already uses |vx|, so it enforces the correct
-  // curvature relation for reverse motion and collapses to zero at rest.
-  const double wz_limit = ackermannWzLimit(constrained.vx);
+  // yawRateLimit() enforces Ackermann curvature limits when in Ackermann mode
+  // and full independent wz_max limits when in DiffDrive mode.
+  const double wz_limit = yawRateLimit(constrained.vx);
   constrained.wz = mppi_math::constrainYawRate(
     requested.wz, previous.wz, config_.az_max * dt, wz_limit);
   return constrained;
@@ -1287,6 +1319,7 @@ bool MppiController::tryReverseFallback(
     params.noise_generation = cuda_noise_generation_;
     params.reverse_mode = true;
     params.reverse_speed_ceiling = reverse_speed_ceiling;
+    params.motion_model = config_.motion_model;
     params.bypass_side = MppiBypassSide::Neutral;
     params.avoidance_stage = MppiAvoidanceStage::Neutral;
     request.measured_speed = measured_speed;
@@ -1467,7 +1500,7 @@ MppiController::SampledSequence MppiController::buildNoisedSequence(
       previous,
       MppiControl{requested_vx, previous.wz},
       dt);
-    const double yaw_limit = ackermannWzLimit(vx_only.vx);
+    const double yaw_limit = yawRateLimit(vx_only.vx);
     const double angular_noise_scale = use_debug_noise_for_test_ ? 1.0 :
       (config_.wz_std > 1e-9 ? std::min(1.0, yaw_limit / config_.wz_std) : 0.0);
     const double requested_wz = nominal.wz + noise.wz * angular_noise_scale;
@@ -1519,19 +1552,28 @@ MppiController::SampledSequence MppiController::buildStructuredSequence(
   // 1.0/.75/1.25/1.5 nominal speed coverage. Profile 2 remains an S-curve;
   // profile 3 (1.25x, 100%) is a full outward arc so a from-rest departure
   // can reach departure_lateral_offset within one horizon.
-  static constexpr std::array<StructuredProfile, 4> profiles{{
+  static constexpr std::array<StructuredProfile, 4> ackermann_profiles{{
     {1.00, 0.55, false},
     {0.75, 0.90, false},
     {1.50, 0.90, true},
     {1.25, 1.00, false},
   }};
+  static constexpr std::array<StructuredProfile, 4> diff_drive_profiles{{
+    {1.00, 0.35, false},
+    {0.75, 0.75, false},
+    {1.25, 0.65, true},
+    {1.25, 0.85, false},
+  }};
+  const bool is_diff_drive = config_.motion_model == MppiMotionModel::DiffDrive;
+  const auto & profiles = is_diff_drive ? diff_drive_profiles : ackermann_profiles;
   const std::size_t profile_index = has_latched_side ?
     sample_index : sample_index / 2;
   const auto & profile = profiles[profile_index % profiles.size()];
   const double direction = has_latched_side ?
     static_cast<double>(bypass_side) :
     (sample_index % 2 == 0 ? 1.0 : -1.0);
-  const double intensity = profile.curvature_fraction;
+  const bool inplace_pivot = is_diff_drive && !has_latched_side && (profile_index % 4 == 3);
+  const double intensity = inplace_pivot ? 0.75 : profile.curvature_fraction;
   const bool s_curve = !has_latched_side && profile.s_curve;
   const double target_speed = std::min(
     config_.vx_max,
@@ -1539,8 +1581,8 @@ MppiController::SampledSequence MppiController::buildStructuredSequence(
 
   for(std::size_t step = first_control_step; step < config_.time_steps; ++step){
     const double dt = step == 0 ? config_.controller_period : config_.model_dt;
-    const double requested_vx = std::max(
-      control_sequence_[step].vx, target_speed);
+    const double requested_vx = inplace_pivot ?
+      0.0 : std::max(control_sequence_[step].vx, target_speed);
     const MppiControl vx_only = constrainControl(
       previous,
       MppiControl{requested_vx, previous.wz},
@@ -1572,7 +1614,7 @@ MppiController::SampledSequence MppiController::buildStructuredSequence(
     }
     const MppiControl requested{
       requested_vx,
-      phase_direction * intensity * ackermannWzLimit(vx_only.vx)};
+      phase_direction * intensity * yawRateLimit(vx_only.vx)};
     sequence[step] = constrainControl(previous, requested, dt);
     previous = sequence[step];
   }
@@ -1641,7 +1683,7 @@ MppiController::SampledSequence MppiController::buildReverseSequence(
          vx_only.vx < -kReverseDistanceEpsilon)
       {
         requested_wz = profile.direction * profile.curvature_fraction *
-          ackermannWzLimit(vx_only.vx);
+          yawRateLimit(vx_only.vx);
       }
       sequence[step] = constrainControl(
         previous,
@@ -1655,7 +1697,7 @@ MppiController::SampledSequence MppiController::buildReverseSequence(
   }
 
   const double angular_noise_scale = config_.wz_std > 1e-9 ?
-    std::min(1.0, ackermannWzLimit(ceiling) / config_.wz_std) : 0.0;
+    std::min(1.0, yawRateLimit(ceiling) / config_.wz_std) : 0.0;
   for(std::size_t step = first_control_step; step < config_.time_steps; ++step){
     const double dt = step == 0 ? config_.controller_period : config_.model_dt;
     const auto noise = debugNoiseAt(sample_index, step);
@@ -1678,7 +1720,7 @@ MppiController::SampledSequence MppiController::buildReverseSequence(
       -ceiling,
       high);
     const double baseline_wz = mppi_math::constrainYawRate(
-      previous.wz, previous.wz, config_.az_max * dt, ackermannWzLimit(sequence[step].vx));
+      previous.wz, previous.wz, config_.az_max * dt, yawRateLimit(sequence[step].vx));
     sampled_sequence.control_energy += mppi_math::angularNoiseEnergy(
       config_.gamma, config_.wz_std, previous.wz, sequence[step].wz, baseline_wz);
     previous = sequence[step];

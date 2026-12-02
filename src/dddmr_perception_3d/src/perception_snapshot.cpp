@@ -4,6 +4,7 @@
 // export. Everything here is standard-library only.
 
 #include <perception_3d/perception_snapshot.h>
+#include <cstdint>
 
 #include <utility>
 

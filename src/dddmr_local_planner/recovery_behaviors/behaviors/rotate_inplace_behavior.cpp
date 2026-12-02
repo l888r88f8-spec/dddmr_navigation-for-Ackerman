@@ -29,6 +29,7 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include <recovery_behaviors/rotate_inplace_behavior.h>
+#include <cstdint>
 
 PLUGINLIB_EXPORT_CLASS(recovery_behaviors::RotateInPlaceBehavior, recovery_behaviors::RobotBehavior)
 
@@ -145,7 +146,7 @@ dddmr_sys_core::RecoveryState RotateInPlaceBehavior::runBehavior(
     global_pose.pose.orientation.z, 
     global_pose.pose.orientation.w);
 
-  double current_angle = tf2::impl::getYaw(global_pose_orientation_initial);
+  double current_angle = tf2::getYaw(global_pose_orientation_initial);
   double start_angle = current_angle;
 
   bool got_180 = false;
@@ -204,7 +205,7 @@ dddmr_sys_core::RecoveryState RotateInPlaceBehavior::runBehavior(
     global_pose.pose.orientation.z, 
     global_pose.pose.orientation.w);
 
-    current_angle = tf2::impl::getYaw(global_pose_orientation);
+    current_angle = tf2::getYaw(global_pose_orientation);
 
     // compute the distance left to rotate
     double dist_left;

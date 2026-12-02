@@ -40,6 +40,7 @@ if(BUILD_TESTING)
 endif()
 
 find_package(PCL REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(OpenCV REQUIRED)
 
 set(dependencies
@@ -67,6 +68,7 @@ set(dependencies
 include_directories(
   include
   ${PCL_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIRS}
 )
 
 # shared data

@@ -29,6 +29,8 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include <perception_3d/static_layer.h>
+#include <algorithm>
+#include <cstdint>
 #include <perception_3d/parameter_utils.h>
 #include <perception_3d/scene_snapshot.h>
 

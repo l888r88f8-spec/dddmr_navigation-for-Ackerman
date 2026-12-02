@@ -28,6 +28,7 @@
  */
 
 #include <mcl_3dl/lidar_measurement_models/lidar_measurement_model_likelihood.h>
+#include <algorithm>
 
 namespace mcl_3dl
 {

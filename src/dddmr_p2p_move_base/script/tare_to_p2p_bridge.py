@@ -57,10 +57,10 @@ class TareToP2PBridge(Node):
         super().__init__('tare_to_p2p_bridge')
 
         self.declare_parameter('global_frame', 'map')
-        self.declare_parameter('robot_base_frame', 'base_link')
+        self.declare_parameter('robot_base_frame', 'diff_drive/mapping_base_link')
         self.declare_parameter('way_point_topic', '/way_point')
         self.declare_parameter('local_path_topic', '/local_path')
-        self.declare_parameter('odom_topic', '/lio_sam/mapping/odometry')
+        self.declare_parameter('odom_topic', '/pgo/base_odom')
         self.declare_parameter('exploration_finish_topic', '/exploration_finish')
         self.declare_parameter('route_action_name', 'get_plan')
         self.declare_parameter('p2p_action_name', 'p2p_move_base')

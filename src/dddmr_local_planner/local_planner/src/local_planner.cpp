@@ -495,6 +495,7 @@ void Local_Planner::initial(
   declare_parameter("mppi.seed", rclcpp::ParameterValue(7));
   declare_parameter("mppi.regenerate_noises", rclcpp::ParameterValue(false));
   declare_parameter("mppi.compute_backend", rclcpp::ParameterValue("cpu"));
+  declare_parameter("mppi.motion_model", rclcpp::ParameterValue("ackermann"));
   declare_parameter("mppi.use_perception_blocked_preemption", rclcpp::ParameterValue(false));
   declare_parameter("mppi.avoidance_geometry_enabled", rclcpp::ParameterValue(true));
   declare_parameter("mppi.preferred_side_min_offset", rclcpp::ParameterValue(0.15));
@@ -609,6 +610,21 @@ void Local_Planner::initial(
       "mppi.compute_backend must be exactly 'cpu' or 'cuda', got '" +
       compute_backend_value + "'");
   }
+  const std::string motion_model_value =
+    this->get_parameter("mppi.motion_model").as_string();
+  if(!parseMppiMotionModel(motion_model_value, mppi_config.motion_model)){
+    RCLCPP_ERROR(
+      this->get_logger().get_child(name_),
+      "mppi.motion_model='%s' is invalid; expected exactly 'ackermann' or 'diff_drive'",
+      motion_model_value.c_str());
+    throw std::invalid_argument(
+      "mppi.motion_model must be exactly 'ackermann' or 'diff_drive', got '" +
+      motion_model_value + "'");
+  }
+  RCLCPP_INFO(
+    this->get_logger().get_child(name_),
+    "mppi.motion_model: %s",
+    toString(mppi_config.motion_model));
   mppi_environment_backend_error_.clear();
   if(mppi_config.compute_backend == MppiComputeBackend::Cuda){
     mppi_environment_backend_ = MppiEnvironmentBackend::kGpuLocalGrid;
@@ -663,7 +679,7 @@ void Local_Planner::initial(
   const std::string configured_global_frame =
     declare_or_get_string("global_frame", "map");
   const std::string shared_input_cloud_topic =
-    declare_or_get_string("input_cloud_topic", "/lio_sam/localization/current_lidar");
+    declare_or_get_string("input_cloud_topic", "/localization/current_lidar");
   const std::string shared_preprocessed_topic =
     declare_or_get_string("preprocessed_cloud_topic", "/local_grid/obstacle_cloud");
   mppi_obstacle_cloud_topic_ = shared_preprocessed_topic.empty() ?
@@ -2413,6 +2429,11 @@ std::vector<MppiTrajectoryPoint> Local_Planner::buildMppiDistanceProbe(
   }
   const bool planar = planar_scene != nullptr && planar_scene->frame.valid;
   const auto & probe_config = mppi_controller_.config();
+  if(probe_config.motion_model == MppiMotionModel::DiffDrive &&
+     std::fabs(terminal.vx) < 0.05 && std::fabs(terminal.wz) > 1e-3)
+  {
+    return probe;
+  }
   if(probe_config.evaluation_distance <= 1e-3 ||
     probe_config.evaluation_step <= 1e-3 ||
     (planar ? planar_scene->grid.point_count == 0 :
@@ -2539,6 +2560,8 @@ MppiCriticData Local_Planner::buildMppiCriticData(
     obstacle_config.evaluation_max_points = controller_config.evaluation_max_points;
     obstacle_config.check_every_obstacle_point = false;
     obstacle_config.skip_host_readback = skip_readback;
+    obstacle_config.skip_inplace_rotation_probe =
+      controller_config.motion_model == MppiMotionModel::DiffDrive;
 
     if(planar){
       // Upload the 2-D grid once per composed scene. The monotonic scene
@@ -2759,6 +2782,7 @@ MppiCriticData Local_Planner::buildMppiCriticData(
   data.vx_min = mppi_controller_.config().vx_min;
   data.vx_max = mppi_controller_.config().vx_max;
   data.min_turning_radius =
+    mppi_controller_.config().motion_model == MppiMotionModel::DiffDrive ? 0.0 :
     mppi_controller_.config().wheelbase /
     std::max(1e-6, std::tan(mppi_controller_.config().max_steer));
   data.model_dt = mppi_controller_.config().model_dt;

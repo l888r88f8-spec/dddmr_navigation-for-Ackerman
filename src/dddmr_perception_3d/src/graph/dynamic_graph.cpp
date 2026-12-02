@@ -30,6 +30,7 @@
 */
 //@For graph
 #include <perception_3d/dynamic_graph.h>
+#include <algorithm>
 
 namespace perception_3d
 {

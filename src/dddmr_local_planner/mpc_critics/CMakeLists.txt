@@ -28,6 +28,7 @@ find_package(pcl_conversions REQUIRED)
 find_package(base_trajectory REQUIRED)
 
 find_package(PCL REQUIRED)
+find_package(Eigen3 REQUIRED)
 
 set(dependencies
   rclcpp
@@ -55,6 +56,7 @@ set(dependencies
 include_directories(
   include
   ${PCL_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIRS}
   ${base_trajectory_INCLUDE_DIRS}
 )
 

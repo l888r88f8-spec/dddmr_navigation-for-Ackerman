@@ -1,4 +1,6 @@
 #include "local_planner/mppi_obstacle_geometry.h"
+#include <cstdint>
+#include <limits>
 
 #include <algorithm>
 #include <array>

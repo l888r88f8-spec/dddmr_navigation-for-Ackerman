@@ -34,7 +34,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
-#include <tf2_ros/buffer.h>
+#include <tf2_ros/buffer.hpp>
 
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "dddmr_sys_core/action/p_to_p_move_base.hpp"

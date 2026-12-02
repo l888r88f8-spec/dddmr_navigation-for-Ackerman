@@ -29,6 +29,10 @@
 
 #include <mcl_3dl.h>
 
+#include <algorithm>
+#include <pcl/common/io.h>
+#include <pcl/console/print.h>
+
 using std::placeholders::_1;
 using std::placeholders::_2;
 using std::placeholders::_3;
@@ -260,10 +264,10 @@ bool MCL3dlNode::getBaselink2SensorAF3(std_msgs::msg::Header sensor_header, Eige
   return true;
 }
 
-void MCL3dlNode::cbLeGoFeatureCloud(const sensor_msgs::msg::PointCloud2::SharedPtr pc_sharpMsg,
-                    const sensor_msgs::msg::PointCloud2::SharedPtr pc_less_sharpMsg,
-                    const sensor_msgs::msg::PointCloud2::SharedPtr pc_flatMsg,
-                    const sensor_msgs::msg::PointCloud2::SharedPtr pc_less_flatMsg){
+void MCL3dlNode::cbLeGoFeatureCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_sharpMsg,
+                    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_less_sharpMsg,
+                    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_flatMsg,
+                    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_less_flatMsg){
   
   std::unique_lock<std::mutex> lock(protect_measure_in_odomcb_);
 

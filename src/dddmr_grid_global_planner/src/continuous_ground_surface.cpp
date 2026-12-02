@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "grid_global_planner/continuous_ground_surface.h"
+#include <array>
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>

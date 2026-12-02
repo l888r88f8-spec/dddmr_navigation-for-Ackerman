@@ -6,6 +6,7 @@ from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -14,6 +15,11 @@ def generate_launch_description():
     use_sim = LaunchConfiguration('use_sim')
     use_rviz = LaunchConfiguration('use_rviz')
     rviz_config = LaunchConfiguration('rviz_config')
+    robot = LaunchConfiguration('robot')
+    mapping_base = ParameterValue([robot, '/mapping_base_link'], value_type=str)
+    mapping_lidar = ParameterValue([robot, '/mapping_lidar_link'], value_type=str)
+    base_odometry = '/pgo/base_odom'
+    registered_scan = '/pgo/current_lidar'
 
     exploration_config = os.path.join(
         p2p_share_dir,
@@ -37,6 +43,8 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument('robot', default_value='diff_drive',
+                              choices=('diff_drive', 'ackermann')),
         DeclareLaunchArgument(
             'use_sim',
             default_value=os.environ.get('USE_SIM_TIME') or 'false',
@@ -65,8 +73,8 @@ def generate_launch_description():
             output='screen',
             respawn=False,
             remappings=[
-                ('/state_estimation', '/lio_sam/mapping/odometry'),
-                ('/registered_scan', '/lio_sam/mapping/cloud_registered_raw'),
+                ('/state_estimation', base_odometry),
+                ('/registered_scan', registered_scan),
             ],
             parameters=[terrain_analysis_config, {'use_sim_time': use_sim}],
         ),
@@ -79,8 +87,8 @@ def generate_launch_description():
             output='screen',
             respawn=False,
             remappings=[
-                ('/state_estimation', '/lio_sam/mapping/odometry'),
-                ('/registered_scan', '/lio_sam/mapping/cloud_registered_raw'),
+                ('/state_estimation', base_odometry),
+                ('/registered_scan', registered_scan),
             ],
             parameters=[{
                 'use_sim_time': use_sim,
@@ -111,7 +119,11 @@ def generate_launch_description():
             name='tare_planner_node',
             output='screen',
             respawn=False,
-            parameters=[tare_config, {'use_sim_time': use_sim}],
+            parameters=[tare_config, {
+                'use_sim_time': use_sim,
+                'sub_state_estimation_topic_': base_odometry,
+                'sub_registered_scan_topic_': registered_scan,
+            }],
         ),
 
         # 4. 探索桥接节点：提供轻量 /get_plan，并将 /way_point 转发给 /p2p_move_base
@@ -125,10 +137,10 @@ def generate_launch_description():
             parameters=[{
                 'use_sim_time': use_sim,
                 'global_frame': 'map',
-                'robot_base_frame': 'base_link',
+                'robot_base_frame': mapping_base,
                 'way_point_topic': '/way_point',
                 'local_path_topic': '/local_path',
-                'odom_topic': '/lio_sam/mapping/odometry',
+                'odom_topic': base_odometry,
                 'exploration_finish_topic': '/exploration_finish',
                 'route_action_name': 'get_plan',
                 'p2p_action_name': 'p2p_move_base',
@@ -144,7 +156,14 @@ def generate_launch_description():
             output='screen',
             respawn=False,
             emulate_tty=True,
-            parameters=[exploration_config, {'use_sim_time': use_sim}],
+            parameters=[exploration_config, {
+                'use_sim_time': use_sim,
+                'robot_base_frame': mapping_base,
+                'sensor_frame': mapping_lidar,
+                'input_cloud_topic': registered_scan,
+                'odom_topic': ParameterValue(['/', robot, '/odom'], value_type=str),
+                'cmd_vel_topic': ParameterValue(['/', robot, '/cmd_vel'], value_type=str),
+            }],
         ),
 
         Node(

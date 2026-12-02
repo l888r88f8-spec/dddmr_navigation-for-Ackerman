@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(ament_cmake REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(message_filters REQUIRED)
@@ -28,6 +29,7 @@ find_package(OpenCV REQUIRED)
 
 set(dependencies
   rclcpp
+  message_filters
   sensor_msgs
   builtin_interfaces
   pcl_conversions

@@ -35,6 +35,7 @@
 #include <angles/angles.h>
 
 #include <chrono>
+#include <limits>
 #include <string>
 #include <vector>
 

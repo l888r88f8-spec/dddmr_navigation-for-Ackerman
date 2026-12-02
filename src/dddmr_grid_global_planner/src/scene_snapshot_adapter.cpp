@@ -3,6 +3,7 @@
 // Grid-only SceneSnapshot admission and static source identity binding.
 
 #include "grid_global_planner/scene_snapshot_adapter.h"
+#include <cstdint>
 
 #include <perception_3d/ground_surface_filter.h>
 

@@ -2,9 +2,9 @@
   ros__parameters:
     # 公共坐标系、话题与预处理窗口
     global_frame: "map"
-    robot_base_frame: "diff_drive/base_link"
-    sensor_frame: "diff_drive/lidar_link"
-    input_cloud_topic: "/lio_sam/deskew/cloud_deskewed"                   # 雷达点云
+    robot_base_frame: "diff_drive/mapping_base_link"
+    sensor_frame: "diff_drive/mapping_lidar_link"
+    input_cloud_topic: "/pgo/current_lidar"                            # PGO 发布的地图坐标系雷达点云
     preprocessed_cloud_topic: "/local_grid/obstacle_cloud"                       # 局部栅格（CUDA/CPU统一）输出非地面障碍点云
     odom_topic: "/diff_drive/odom"                                                          # 底盘真实速度反馈；定位仍由 TF 提供
     perception_window_size: 8.0                                                  # GPU 局部栅格与感知窗口半径（m）
@@ -82,6 +82,7 @@ local_planner:
       model_dt: 0.1
       batch_size: 256
       compute_backend: cuda
+      motion_model: "diff_drive"
       evaluation_distance: 0.0
       structured_candidate_count: 8
       structured_min_vx: 0.40
@@ -90,8 +91,8 @@ local_planner:
       temperature: 0.1
       gamma: 0.015
       vx_std: 0.2
-      wz_std: 0.18
-      vx_min: 0.05
+      wz_std: 0.40
+      vx_min: 0.0
       vx_max: 1.5
       goal_slowdown_distance: 0.5
       reverse_recovery_enabled: true
@@ -102,7 +103,7 @@ local_planner:
       reverse_early_handoff_cycles: 3
       reverse_revalidate_near_distance: 2.0
       reverse_far_invalid_cycles: 3
-      wz_max: 0.526
+      wz_max: 1.2
       ax_min: -3.0
       ax_max: 3.0
       az_max: 3.5

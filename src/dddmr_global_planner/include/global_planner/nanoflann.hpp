@@ -49,6 +49,7 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>  // for abs()
+#include <cstdint>
 #include <cstdlib>  // for abs()
 #include <functional>  // std::reference_wrapper
 #include <future>

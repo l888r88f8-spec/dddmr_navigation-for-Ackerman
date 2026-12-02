@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/offline_surface_evidence.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>

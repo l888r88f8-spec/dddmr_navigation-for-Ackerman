@@ -16,6 +16,7 @@
 #define GRID_GLOBAL_PLANNER__OFFLINE_STATIC_MAP_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>

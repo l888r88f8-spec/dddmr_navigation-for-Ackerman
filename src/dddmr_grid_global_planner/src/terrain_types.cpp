@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "grid_global_planner/terrain_types.h"
+#include <cstdint>
+#include <limits>
 
 #include <algorithm>
 #include <cmath>

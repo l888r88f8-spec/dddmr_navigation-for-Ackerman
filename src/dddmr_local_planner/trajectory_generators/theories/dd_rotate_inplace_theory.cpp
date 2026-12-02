@@ -31,6 +31,9 @@
 #include <trajectory_generators/dd_rotate_inplace_theory.h>
 #include <trajectory_generators/cuboid_parameter_utils.h>
 
+#include <algorithm>
+#include <pcl/common/common.h>
+
 PLUGINLIB_EXPORT_CLASS(trajectory_generators::DDRotateInplaceTheory, trajectory_generators::TrajectoryGeneratorTheory)
 
 namespace trajectory_generators

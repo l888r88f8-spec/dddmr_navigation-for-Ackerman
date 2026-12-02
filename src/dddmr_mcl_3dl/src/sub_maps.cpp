@@ -28,6 +28,8 @@
  */
 
 #include <mcl_3dl/sub_maps.h>
+
+#include <pcl/filters/filter.h>
 namespace mcl_3dl
 {
 SubMaps::SubMaps(std::string name) : Node(name), is_current_ready_(false), 

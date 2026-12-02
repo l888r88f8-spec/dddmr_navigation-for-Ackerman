@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/terrain_grid_builder.h"
+#include <cstdint>
 
 #include "grid_global_planner/continuous_ground_surface.h"
 

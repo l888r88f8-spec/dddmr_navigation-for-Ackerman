@@ -31,6 +31,7 @@
 #ifndef PERCEPTION_3D_ROS_H_
 #define PERCEPTION_3D_ROS_H_
 
+#include <cstdint>
 #include <perception_3d/perception_snapshot.h>
 #include <perception_3d/stacked_perception.h>
 #include "pluginlib/class_loader.hpp"

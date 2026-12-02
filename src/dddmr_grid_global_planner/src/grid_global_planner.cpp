@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/grid_global_planner.h"
+#include <cstdint>
 
 #include <perception_3d/perception_snapshot.h>
 
@@ -37,10 +38,10 @@
 #include "rcutils/logging.h"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 #include "std_msgs/msg/color_rgba.hpp"
-#include "tf2/LinearMath/Matrix3x3.h"
-#include "tf2/LinearMath/Quaternion.h"
-#include "tf2/LinearMath/Vector3.h"
-#include "tf2/time.h"
+#include "tf2/LinearMath/Matrix3x3.hpp"
+#include "tf2/LinearMath/Quaternion.hpp"
+#include "tf2/LinearMath/Vector3.hpp"
+#include "tf2/time.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 namespace grid_global_planner

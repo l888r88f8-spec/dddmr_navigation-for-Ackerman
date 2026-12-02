@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "perception_observation_ingestion.h"  // NOLINT(build/include_subdir): private src/ header
+#include <cstdint>
 
 #include <utility>
 

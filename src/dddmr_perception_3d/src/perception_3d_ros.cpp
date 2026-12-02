@@ -29,9 +29,11 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include <perception_3d/perception_3d_ros.h>
+#include <cstdint>
 
 #include <algorithm>
 #include <chrono>
+#include <rclcpp/version.h>
 
 namespace perception_3d
 {
@@ -193,7 +195,11 @@ void Perception3D_ROS::initial(){
           ("clear_perception_marking", 
           std::bind(&Perception3D_ROS::clearPerceptionsSrv, this, 
           std::placeholders::_1, std::placeholders::_2), 
+#if RCLCPP_VERSION_GTE(28, 0, 0)
+          rclcpp::ServicesQoS(),
+#else
           rmw_qos_profile_services_default,
+#endif
           clear_perception_and_timer_group_);
 }
 

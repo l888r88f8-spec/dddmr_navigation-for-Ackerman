@@ -209,10 +209,10 @@ http://<机器人IP>:8080
 
 | 话题 | 类型 | 用途 |
 | --- | --- | --- |
-| `/lio_sam/localization/global_map` | `sensor_msgs/msg/PointCloud2` | 定位全局地图 |
+| `/localization/global_map` | `sensor_msgs/msg/PointCloud2` | 定位全局地图 |
 | `mapcloud` | `sensor_msgs/msg/PointCloud2` | 导航点云层 |
 | `/weighted_ground` | `sensor_msgs/msg/PointCloud2` | 可选目标点的地面点云 |
-| `/lio_sam/localization/odometry` | `nav_msgs/msg/Odometry` | 小车实时位姿 |
+| `/localization/odometry` | `nav_msgs/msg/Odometry` | 小车实时位姿 |
 | `/global_path` | `nav_msgs/msg/Path` | 规划路径，默认由 `path_topics` 指定 |
 | `/p2p_move_base/_action/status` | `action_msgs/msg/GoalStatusArray` | 导航状态，用于到达目标后自动清除目标箭头和路径 |
 

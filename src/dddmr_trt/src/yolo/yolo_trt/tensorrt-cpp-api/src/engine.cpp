@@ -1,4 +1,6 @@
 #include "engine.h"
+#include <array>
+#include <cstdint>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>

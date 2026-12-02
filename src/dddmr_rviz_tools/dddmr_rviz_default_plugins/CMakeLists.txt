@@ -61,6 +61,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 
 find_package(PCL REQUIRED COMPONENTS filters common io)
+find_package(Eigen3 REQUIRED)
 if(NOT "${PCL_LIBRARIES}" STREQUAL "")
   # This package fails to build on Debian Stretch with a linking error against
   # 'Qt5::Widgets'.  This is a transitive dependency that comes in to PCL via
@@ -80,6 +81,7 @@ endif()
 include_directories(
   include
   ${PCL_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIRS}
 )
 
 set(dddmr_rviz_default_plugins_headers_to_moc

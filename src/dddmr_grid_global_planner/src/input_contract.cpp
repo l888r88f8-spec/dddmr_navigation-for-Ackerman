@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/input_contract.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <limits>

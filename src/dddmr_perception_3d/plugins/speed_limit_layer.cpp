@@ -30,6 +30,9 @@
 */
 #include <perception_3d/speed_limit_layer.h>
 
+#include <pcl/common/centroid.h>
+#include <pcl/common/common.h>
+
 PLUGINLIB_EXPORT_CLASS(perception_3d::SpeedLimitLayer, perception_3d::Sensor)
 
 namespace perception_3d

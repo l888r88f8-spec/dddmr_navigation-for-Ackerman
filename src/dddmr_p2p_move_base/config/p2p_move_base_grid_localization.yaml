@@ -4,7 +4,7 @@
     global_frame: "map"
     robot_base_frame: "diff_drive/base_link"
     sensor_frame: "diff_drive/lidar_link"
-    input_cloud_topic: "/lio_sam/localization/current_lidar"                     # 定位去畸变全量雷达点云（map 系）
+    input_cloud_topic: "/localization/current_lidar"                     # 定位去畸变全量雷达点云（map 系）
     preprocessed_cloud_topic: "/local_grid/obstacle_cloud"                       # 局部栅格（CUDA/CPU统一）输出非地面障碍点云
     map_topic: "mapcloud"
     ground_topic: "mapground"
@@ -16,7 +16,7 @@
     expected_sensor_time: 0.8                                                    # 共享传感器时间容忍（s）
 
     # 车体包络（碰撞检测）
-    cuboid:
+    cuboid: 
       flb: [0.50, 0.32, -0.32]                                                   # front-left-bottom
       frb: [0.50, -0.32, -0.32]                                                  # front-right-bottom
       flt: [0.50, 0.32, 0.55]                                                    # front-left-top
@@ -162,6 +162,7 @@ grid_global_planner:
       max_samples: 100000                                                        # 最终路径验证采样预算。
 
     diagnostics:
+      max_visualization_points: 0
       publish_terrain_debug: true                                                  # 基础栅格显示；启动时发布一次完整地形，false 仅清空且无重绘；修改后重启。
       publish_terrain_cost_debug: false                                            # 障碍代价着色与后台 2 Hz 重绘；false 保留基础地形和地图后台更新；修改后重启。
       publish_search_corridor_debug: false                                          # 搜索走廊 MarkerArray；仅在有订阅者时采集，发布到 /grid_global_planner/search_corridors。
@@ -191,7 +192,7 @@ perception_3d_global:
 
       support:
         mapping_mode: false                                                      # 建图模式；开启后通常会关闭边缘检测
-        enable_edge_detection: true                                              # 是否启用边缘检测
+        enable_edge_detection: false                                             # grid 模式不读取静态图边权，关闭以避免启动时长达 40s+ 的互斥锁阻塞
         generate_static_graph: false                                             # 是否生成静态图缓存
         merge_ground_layers: true                                                # 是否合并多层地面点
         merge_ground_xy_resolution: 0.3                                          # 合并地面 XY 分辨率（m）
@@ -247,6 +248,7 @@ local_planner:
       model_dt: 0.05                                                             # MPPI 模型步长（s）；与 20Hz controller_period 对齐以启用控制序列 shift
       batch_size: 256                                                            # 采样批量；点云 KDTree 查询较重，优先保证实时预算
       compute_backend: cuda                                                      # cuda: GPU局部栅格+CUDA MPPI；cpu: CPU平面栅格+CPU MPPI
+      motion_model: "diff_drive"                                                 # 底盘运动学模型: ackermann | diff_drive
       structured_candidate_count: 8                                              # 成对连续圆弧/S弯候选，保证小批量中存在完整绕障控制形状
       structured_min_vx: 0.40                                                    # 结构化绕障模板最低目标速度，静止启动时仍可产生可分类的横向位移
       departure_lateral_offset: 0.42                                             # 绕障侧向脱离阈值（m）= 半车宽 0.32 + 碰撞裕度 0.10；越过后允许回舵
@@ -254,8 +256,8 @@ local_planner:
       temperature: 0.1                                                           # MPPI softmax 温度；降低后更跟随低代价绕障样本，减少左右平均抵消
       gamma: 0.015                                                               # 控制能量项权重
       vx_std: 0.2                                                                # 线速度高斯噪声标准差
-      wz_std: 0.18                                                               # Ackermann 可行域内角速度噪声，避免大量样本裁成正负满舵
-      vx_min: 0.0                                                                # Ackermann 平台默认只前进
+      wz_std: 0.40                                                               # 双轮差速角速度噪声标准差，支持原地转向与大曲率绕障
+      vx_min: 0.0                                                                # 双轮差速前向最小线速度（允许 0 速原地转向）
       vx_max: 2.0                                                                # 空旷直线路段速度上限（m/s），实际速度由轨迹优化决定
       goal_slowdown_distance: 0.3                                                # 距终点该距离内线速度上限从 vx_max 线性降到 vx_min；0 关闭
       reverse_recovery_enabled: true                                             # 前进不可行时，按后退后能否完整绕障选择退让路线
@@ -266,19 +268,19 @@ local_planner:
       reverse_early_handoff_cycles: 6                                            # 连续确认前向 MPPI 可行的控制周期数（20Hz下保持0.3s）
       reverse_revalidate_near_distance: 2.0                                      # 退避路线近场立即急停重验距离（m）
       reverse_far_invalid_cycles: 6                                              # 远场点云抖动连续失效多少帧才重搜（20Hz下保持0.3s）
-      wz_max: 0.526                                                              # 角速度硬上限，最终还会被 steering 几何约束裁剪
+      wz_max: 1.2                                                                # 双轮差速独立角速度硬上限（rad/s），不按线速度做转向角裁剪
       ax_min: -3.0                                                               # 最大减速度
       ax_max: 3.0                                                                # 最大加速度，避免启动时速度被钳在 vx_min
       az_max: 3.5                                                                # 最大角加速度，保持初始转向采样有足够响应
-      wheelbase: 0.550                                                           # 实车轴距（m，当前 Hunter SE 驱动 HunterSEParams）
-      max_steer: 0.3270520925102273                                              # 虚拟中央最大转角（rad）= HunterSEParams 0.3270520925102273；由前轮内角22°、轴距0.550、轮距0.520推导，R≈1.6213 m
+      wheelbase: 0.550                                                           # 仅 ackermann 模式使用；diff_drive 模式下不生效
+      max_steer: 0.3270520925102273                                              # 仅 ackermann 模式使用；diff_drive 模式下不生效
       seed: 7                                                                    # 固定 seed，保证离线测试可复现
       regenerate_noises: false                                                   # 与 Nav2 默认一致，跨周期复用噪声以稳定绕障方向
       use_perception_blocked_preemption: false                                   # MPPI 避障时不让路径阻塞意见提前触发重规划，由 critic 体系判断是否可绕行
       gpu_local_grid:
         cloud_qos: "sensor_data"                                                 # 输入话题和超时继承顶部 input_cloud_topic / expected_sensor_time；sensor_data | reliable
         sensor_height_fallback: 0.40                                             # sensor TF 缺失时的回退高度（m）
-        publish_debug_clouds: false                                               # 发布 gpu_local_grid/ground_cloud 供诊断显示
+        publish_debug_clouds: true                                                # 发布 gpu_local_grid/ground_cloud 供诊断显示
         status_log_period_sec: 0.0                                               # GPU 局部栅格周期状态日志（s）；0 关闭，>0 按周期输出
         voxel_size: 0.10                                                         # 3D 体素分辨率（m），窗口尺寸自动跟随 perception_window_size
         blind_zone_radius: 2.0                                                   # 近场盲区半径（m）

@@ -55,15 +55,15 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
-#include "tf2_ros/transform_broadcaster.h"
-#include "tf2_ros/transform_listener.h"
-#include "tf2_ros/message_filter.h"
-#include "tf2_ros/create_timer_ros.h"
-#include "tf2/LinearMath/Transform.h"
-#include "tf2_ros/buffer.h"
-#include "tf2/time.h"
-#include "tf2/transform_datatypes.h"
-#include "tf2/utils.h"
+#include "tf2_ros/transform_broadcaster.hpp"
+#include "tf2_ros/transform_listener.hpp"
+#include "tf2_ros/message_filter.hpp"
+#include "tf2_ros/create_timer_ros.hpp"
+#include "tf2/LinearMath/Transform.hpp"
+#include "tf2_ros/buffer.hpp"
+#include "tf2/time.hpp"
+#include "tf2/transform_datatypes.hpp"
+#include "tf2/utils.hpp"
 
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_types.h>
@@ -88,9 +88,9 @@
 #include <mcl_3dl/vec3.h>
 
 /*sync topics from lego loam from featureAssociation node.*/
-#include <message_filters/subscriber.h>
-#include <message_filters/synchronizer.h>
-#include <message_filters/sync_policies/approximate_time.h>
+#include <message_filters/subscriber.hpp>
+#include <message_filters/synchronizer.hpp>
+#include <message_filters/sync_policies/approximate_time.hpp>
 
 
 /*allows us to use pcl::transformPointCloud function*/
@@ -159,10 +159,10 @@ class MCL3dlNode : public rclcpp::Node
     void cbOdom(const nav_msgs::msg::Odometry::SharedPtr msg);
     bool getBaselink2SensorAF3(std_msgs::msg::Header sensor_header, Eigen::Affine3d& trans_b2s_af3);
 
-    void cbLeGoFeatureCloud(const sensor_msgs::msg::PointCloud2::SharedPtr pc_sharpMsg,
-                    const sensor_msgs::msg::PointCloud2::SharedPtr pc_less_sharpMsg,
-                    const sensor_msgs::msg::PointCloud2::SharedPtr pc_flatMsg,
-                    const sensor_msgs::msg::PointCloud2::SharedPtr pc_less_flatMsg);
+    void cbLeGoFeatureCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_sharpMsg,
+                    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_less_sharpMsg,
+                    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_flatMsg,
+                    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & pc_less_flatMsg);
     
     void measure(std::map<std::string, pcl::PointCloud<pcl_t>::Ptr> pcl_segmentations);
     

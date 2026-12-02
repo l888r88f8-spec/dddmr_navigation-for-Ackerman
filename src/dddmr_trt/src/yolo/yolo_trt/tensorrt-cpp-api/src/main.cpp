@@ -1,4 +1,5 @@
 #include "cmd_line_parser.h"
+#include <array>
 #include "engine.h"
 #include <chrono>
 #include <opencv2/cudaimgproc.hpp>

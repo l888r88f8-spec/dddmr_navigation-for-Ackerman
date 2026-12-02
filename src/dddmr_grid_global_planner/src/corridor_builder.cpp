@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/corridor_builder.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>

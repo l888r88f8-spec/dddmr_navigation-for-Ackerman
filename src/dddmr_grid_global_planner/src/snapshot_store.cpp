@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/snapshot_store.h"
+#include <cstdint>
 
 #include <chrono>
 #include <cstddef>

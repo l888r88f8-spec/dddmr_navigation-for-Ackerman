@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/obstacle_tile.h"
+#include <array>
 
 #include <cmath>
 #include <cstddef>

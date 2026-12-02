@@ -1,5 +1,6 @@
 #pragma once
 #include "engine.h"
+#include <array>
 #include <fstream>
 
 // Utility method for checking if a file exists on disk

@@ -33,6 +33,7 @@ struct MppiCudaObstacleConfig
   std::size_t evaluation_max_points = 64;
   bool check_every_obstacle_point = false;
   bool skip_host_readback = false;
+  bool skip_inplace_rotation_probe = false;
 };
 
 struct MppiCudaObstaclePose

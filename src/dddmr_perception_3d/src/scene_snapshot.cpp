@@ -5,6 +5,7 @@
 // owned point clouds and query trees.
 
 #include <perception_3d/scene_snapshot.h>
+#include <cstdint>
 
 #include <cstring>
 #include <limits>

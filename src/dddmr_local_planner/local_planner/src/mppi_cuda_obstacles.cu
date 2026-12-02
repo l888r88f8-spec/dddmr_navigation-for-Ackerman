@@ -65,6 +65,7 @@ struct GpuConfig
   std::size_t trajectory_point_step;
   std::size_t evaluation_max_points;
   int check_every_obstacle_point;
+  int skip_inplace_rotation_probe;
 };
 
 struct GpuPose
@@ -861,6 +862,11 @@ __global__ void planarProbeKernel(
   double probe_y = terminal_pose.y;
   double probe_yaw = terminal_pose.yaw;
   const MppiControl terminal = controls[control_start + control_count - 1];
+  if(config.skip_inplace_rotation_probe != 0 &&
+     fabs(terminal.vx) < 0.05 && fabs(terminal.wz) > 1e-3)
+  {
+    return;
+  }
   const double direction = terminal.vx >= 0.0 ? 1.0 : -1.0;
   const double curvature =
     fabs(terminal.vx) > 1e-6 ? terminal.wz / terminal.vx : 0.0;
@@ -1031,6 +1037,11 @@ __global__ void rolloutKernel(
   double probe_y = y;
   double probe_yaw = yaw;
   const MppiControl terminal = controls[control_start + control_count - 1];
+  if(config.skip_inplace_rotation_probe != 0 &&
+     fabs(terminal.vx) < 0.05 && fabs(terminal.wz) > 1e-3)
+  {
+    return;
+  }
   const double direction = terminal.vx >= 0.0 ? 1.0 : -1.0;
   const double curvature =
     fabs(terminal.vx) > 1e-6 ? terminal.wz / terminal.vx : 0.0;
@@ -1478,6 +1489,8 @@ public:
     gpu_config.evaluation_max_points = config.evaluation_max_points;
     gpu_config.check_every_obstacle_point =
       config.check_every_obstacle_point ? 1 : 0;
+    gpu_config.skip_inplace_rotation_probe =
+      config.skip_inplace_rotation_probe ? 1 : 0;
     const GpuPose gpu_pose{
       initial_pose.x, initial_pose.y, initial_pose.z, initial_pose.yaw};
     const MppiCudaLaunchGeometry launch =
@@ -1931,6 +1944,8 @@ public:
     gpu_config.evaluation_max_points = config.evaluation_max_points;
     gpu_config.check_every_obstacle_point =
       config.check_every_obstacle_point ? 1 : 0;
+    gpu_config.skip_inplace_rotation_probe =
+      config.skip_inplace_rotation_probe ? 1 : 0;
     MppiPlanarObstacleGridView planar_view;
     planar_view.cell_offsets = planar_offsets_;
     planar_view.points_xy = planar_points_xy_;

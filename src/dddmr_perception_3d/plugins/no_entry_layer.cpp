@@ -30,6 +30,9 @@
 */
 #include <perception_3d/no_entry_layer.h>
 
+#include <pcl/common/centroid.h>
+#include <pcl/common/common.h>
+
 PLUGINLIB_EXPORT_CLASS(perception_3d::NoEntryLayer, perception_3d::Sensor)
 
 namespace perception_3d

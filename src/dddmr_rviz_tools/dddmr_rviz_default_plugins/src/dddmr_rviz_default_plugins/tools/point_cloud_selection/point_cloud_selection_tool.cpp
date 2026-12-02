@@ -43,6 +43,9 @@
 
 #include "dddmr_rviz_default_plugins/tools/move/move_tool.hpp"
 
+#include <pcl/common/centroid.h>
+#include <pcl/common/common.h>
+
 #include "rviz_common/interaction/selection_manager.hpp"
 #include "rviz_common/display_context.hpp"
 #include "rviz_common/render_panel.hpp"

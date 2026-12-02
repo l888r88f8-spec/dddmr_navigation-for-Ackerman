@@ -45,6 +45,7 @@ struct MppiGenerationParams
   // host/device constraint and noise math as forward sampling.
   bool reverse_mode = false;
   double reverse_speed_ceiling = 0.0;
+  MppiMotionModel motion_model = MppiMotionModel::Ackermann;
   MppiBypassSide bypass_side = MppiBypassSide::Neutral;
   MppiAvoidanceStage avoidance_stage = MppiAvoidanceStage::Neutral;
 };

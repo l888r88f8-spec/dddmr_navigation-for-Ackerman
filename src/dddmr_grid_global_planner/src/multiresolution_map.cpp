@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/multiresolution_map.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>

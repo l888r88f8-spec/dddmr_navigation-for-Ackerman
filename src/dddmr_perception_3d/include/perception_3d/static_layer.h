@@ -31,6 +31,7 @@
 #ifndef PERCEPTION_3D_STATIC_LAYER_H_
 #define PERCEPTION_3D_STATIC_LAYER_H_
 
+#include <cstdint>
 #include <perception_3d/ground_surface_filter.h>
 #include <perception_3d/sensor.h>
 

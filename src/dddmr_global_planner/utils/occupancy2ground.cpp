@@ -29,6 +29,7 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include "rclcpp/rclcpp.hpp"
+#include <algorithm>
 
 #include "pcl/common/transforms.h"
 #include "pcl/PCLPointCloud2.h"

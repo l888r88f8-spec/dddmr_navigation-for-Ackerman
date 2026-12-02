@@ -31,6 +31,7 @@
 #ifndef PERCEPTION_3D_MULTILAYER_SPINNING_LIDAR_LAYER_H_
 #define PERCEPTION_3D_MULTILAYER_SPINNING_LIDAR_LAYER_H_
 
+#include <cstdint>
 #include <perception_3d/sensor.h>
 
 #include <perception_3d/cluster_marking.h>

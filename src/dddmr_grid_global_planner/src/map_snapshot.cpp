@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "grid_global_planner/map_snapshot.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>

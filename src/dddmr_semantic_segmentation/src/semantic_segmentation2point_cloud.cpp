@@ -1,4 +1,5 @@
 #include <semantic_segmentation2point_cloud.h>
+#include <algorithm>
 
 SemanticSegmentation2PointCloud::SemanticSegmentation2PointCloud(std::string name):Node(name){
   
@@ -44,8 +45,8 @@ SemanticSegmentation2PointCloud::SemanticSegmentation2PointCloud(std::string nam
 
 }
 
-void SemanticSegmentation2PointCloud::cbMaskDepthImg(const sensor_msgs::msg::Image::SharedPtr mask,
-                    const sensor_msgs::msg::Image::SharedPtr depth){
+void SemanticSegmentation2PointCloud::cbMaskDepthImg(const sensor_msgs::msg::Image::ConstSharedPtr & mask,
+                    const sensor_msgs::msg::Image::ConstSharedPtr & depth){
 
   RCLCPP_DEBUG(this->get_logger(), "Sync");
   RCLCPP_INFO_ONCE(this->get_logger(), "Semantic segmentation mask encoding is %s", mask->encoding.c_str());

@@ -1,4 +1,5 @@
 #include "local_planner/mppi_directed_retreat.h"
+#include <cstdint>
 
 #include <algorithm>
 #include <chrono>
@@ -169,6 +170,40 @@ bool validateRoutePoint(
   return validator(checked);
 }
 
+double searchMaxCurvature(const MppiConfig & config)
+{
+  if(config.motion_model == MppiMotionModel::DiffDrive){
+    const double bypass_speed =
+      (std::isfinite(config.reverse_bypass_max_speed) &&
+       config.reverse_bypass_max_speed > 0.0) ?
+      config.reverse_bypass_max_speed : kMaxBypassSpeed;
+    const double ref_speed = std::max(0.25, std::min(bypass_speed, config.vx_max));
+    return (std::isfinite(config.wz_max) && config.wz_max > 0.0) ?
+      std::min(2.5, config.wz_max / ref_speed) : 0.0;
+  }
+  return std::tan(config.max_steer) / std::max(kMinWheelbase, config.wheelbase);
+}
+
+bool validateInPlaceTurn(
+  MppiRetreatPose & pose,
+  const double wz,
+  const double dt,
+  const MppiDirectedRetreat::PoseValidator & validator)
+{
+  const double total_yaw = wz * dt;
+  const double max_step_yaw = kSearchSweepResolution / kSearchBodySweepRadius;
+  const int steps = std::max(
+    1, static_cast<int>(std::ceil(std::abs(total_yaw) / max_step_yaw)));
+  const double step_dt = dt / static_cast<double>(steps);
+  for(int step = 0; step < steps; ++step){
+    pose = MppiDirectedRetreat::advance(pose, {0.0, wz}, step_dt);
+    if(!validator(pose)){
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 MppiRetreatPose MppiDirectedRetreat::advance(
@@ -332,8 +367,7 @@ bool MppiDirectedRetreat::search(
     search_ = std::make_shared<SearchState>();
     search_->start = projected_start;
     search_->goal = goal;
-    search_->curvature =
-      std::tan(config.max_steer) / std::max(kMinWheelbase, config.wheelbase);
+    search_->curvature = searchMaxCurvature(config);
     if(!std::isfinite(search_->curvature) || search_->curvature <= 0.0){
       search_.reset();
       return false;
@@ -732,9 +766,8 @@ MppiResult MppiDirectedRetreat::compute(
   auto pose = current;
   auto previous = measured;
   std::size_t cursor = progress_;
-  const double curvature =
-    std::tan(config.max_steer) /
-    std::max(kMinWheelbase, config.wheelbase);
+  const bool is_diff_drive = config.motion_model == MppiMotionModel::DiffDrive;
+  const double curvature = searchMaxCurvature(config);
   const std::size_t end = reverse ? reverse_end_ : route_.size() - 1;
   if(config.shift_control_sequence){
     result.optimal_sequence.push_back(measured);
@@ -808,26 +841,65 @@ MppiResult MppiDirectedRetreat::compute(
     {
       requested = 0.0;
     }
-    const double vx = std::clamp(
-      requested, previous.vx + config.ax_min * dt,
-      previous.vx + config.ax_max * dt);
-    const double wanted_curvature = std::clamp(
-      2.0 * lateral /
-        std::max(kMinLateralDistanceSquared, dx * dx + dy * dy),
-      -curvature, curvature);
-    double wz = std::clamp(
-      vx * wanted_curvature,
-      previous.wz - config.az_max * dt,
-      previous.wz + config.az_max * dt);
-    wz = std::clamp(
-      wz, -std::min(config.wz_max, std::abs(vx) * curvature),
-      std::min(config.wz_max, std::abs(vx) * curvature));
+    double vx = 0.0;
+    double wz = 0.0;
+    if(is_diff_drive){
+      const double track_curvature = std::max(curvature, 2.5);
+      const double wanted_curvature = std::clamp(
+        2.0 * lateral /
+          std::max(kMinLateralDistanceSquared, dx * dx + dy * dy),
+        -track_curvature, track_curvature);
+      if(std::abs(wanted_curvature) > 1e-6 &&
+         std::isfinite(config.wz_max) && config.wz_max > 0.0)
+      {
+        requested = std::copysign(
+          std::min(std::abs(requested), config.wz_max / std::abs(wanted_curvature)),
+          requested);
+      }
+      vx = std::clamp(
+        requested, previous.vx + config.ax_min * dt,
+        previous.vx + config.ax_max * dt);
+      double desired_wz = vx * wanted_curvature;
+      if(phase_ == Phase::FollowBypass && std::abs(vx) <= kStopSpeed &&
+         std::hypot(dx, dy) > 0.05)
+      {
+        desired_wz = std::clamp(
+          2.0 * angle(std::atan2(dy, dx) - pose.yaw),
+          -config.wz_max, config.wz_max);
+      }
+      wz = std::clamp(
+        desired_wz,
+        previous.wz - config.az_max * dt,
+        previous.wz + config.az_max * dt);
+      wz = std::clamp(wz, -config.wz_max, config.wz_max);
+    }
+    else{
+      vx = std::clamp(
+        requested, previous.vx + config.ax_min * dt,
+        previous.vx + config.ax_max * dt);
+      const double wanted_curvature = std::clamp(
+        2.0 * lateral /
+          std::max(kMinLateralDistanceSquared, dx * dx + dy * dy),
+        -curvature, curvature);
+      wz = std::clamp(
+        vx * wanted_curvature,
+        previous.wz - config.az_max * dt,
+        previous.wz + config.az_max * dt);
+      wz = std::clamp(
+        wz, -std::min(config.wz_max, std::abs(vx) * curvature),
+        std::min(config.wz_max, std::abs(vx) * curvature));
+    }
     const MppiControl control{vx, wz};
 
     // Validate the actual constrained tracking controls, including their swept
     // body, exactly as they will be executed.
     if(std::abs(vx) > 1e-9){
       if(!primitive(pose, vx * dt, wz / vx, valid)){
+        return reject_tracking();
+      }
+    }
+    else if(is_diff_drive && std::abs(wz) > 1e-9){
+      if(!validateInPlaceTurn(pose, wz, dt, valid)){
         return reject_tracking();
       }
     }
@@ -875,9 +947,8 @@ MppiResult MppiDirectedRetreat::brakingCommand(
   if(config.shift_control_sequence){
     result.optimal_sequence.push_back(control);
   }
-  const double curvature =
-    std::tan(config.max_steer) /
-    std::max(kMinWheelbase, config.wheelbase);
+  const bool is_diff_drive = config.motion_model == MppiMotionModel::DiffDrive;
+  const double curvature = searchMaxCurvature(config);
   // At rest the pose does not change, so one validation covers every trailing
   // stationary step; repeating it would cost a full sequence of identical
   // local-map queries on every search cycle.
@@ -893,9 +964,14 @@ MppiResult MppiDirectedRetreat::brakingCommand(
     control.wz = std::clamp(
       0.0, control.wz - config.az_max * dt,
       control.wz + config.az_max * dt);
-    control.wz = std::clamp(
-      control.wz, -std::abs(control.vx) * curvature,
-      std::abs(control.vx) * curvature);
+    if(is_diff_drive){
+      control.wz = std::clamp(control.wz, -config.wz_max, config.wz_max);
+    }
+    else{
+      control.wz = std::clamp(
+        control.wz, -std::abs(control.vx) * curvature,
+        std::abs(control.vx) * curvature);
+    }
     if(std::abs(control.vx) > 1e-9){
       rest_validated = false;
       if(!primitive(
@@ -903,6 +979,14 @@ MppiResult MppiDirectedRetreat::brakingCommand(
       {
         // No validated braking command exists this cycle. There is nothing
         // safe to command; keep braking latched so the next cycle retries.
+        result.optimal_sequence.clear();
+        result.has_valid_control = false;
+        return result;
+      }
+    }
+    else if(is_diff_drive && std::abs(control.wz) > 1e-9){
+      rest_validated = false;
+      if(!validateInPlaceTurn(pose, control.wz, dt, validator)){
         result.optimal_sequence.clear();
         result.has_valid_control = false;
         return result;

@@ -102,6 +102,14 @@ MPPI_HD inline double ackermannLimit(const MppiGenerationParams & params, const 
   return minValue(params.wz_max, steering_limit);
 }
 
+MPPI_HD inline double yawRateLimit(const MppiGenerationParams & params, const double vx)
+{
+  if(params.motion_model == MppiMotionModel::DiffDrive){
+    return maxValue(0.0, params.wz_max);
+  }
+  return ackermannLimit(params, vx);
+}
+
 MPPI_HD inline double constrainYawRate(
   const double requested_wz, const double previous_wz,
   const double max_yaw_change, const double yaw_limit)
@@ -150,7 +158,7 @@ MPPI_HD inline MppiControl constrain(
     constrained.vx, minValue(bounded_low, bounded_high),
     maxValue(bounded_low, bounded_high));
 
-  const double limit = ackermannLimit(params, constrained.vx);
+  const double limit = yawRateLimit(params, constrained.vx);
   constrained.wz = constrainYawRate(requested.wz, previous.wz, params.az_max * dt, limit);
   return constrained;
 }
@@ -217,7 +225,7 @@ MPPI_HD inline void generateNoisedSample(
     const double requested_vx = warm_vx + noise_value.vx;
     const MppiControl vx_only = constrainDefault(
       params, previous, MppiControl{requested_vx, previous.wz}, dt);
-    const double yaw_limit = ackermannLimit(params, vx_only.vx);
+    const double yaw_limit = yawRateLimit(params, vx_only.vx);
     const double angular_noise_scale = params.use_debug_noise ? 1.0 :
       (params.wz_std > 1e-9 ? minValue(1.0, yaw_limit / params.wz_std) : 0.0);
     const double requested_wz = warm_wz + noise_value.wz * angular_noise_scale;
@@ -251,19 +259,28 @@ MPPI_HD inline void generateStructuredSample(
     bool s_curve;
   };
   // Same explicit profile map as MppiController::buildStructuredSequence.
-  const StructuredProfile profiles[4] = {
+  const StructuredProfile ackermann_profiles[4] = {
     {1.00, 0.55, false},
     {0.75, 0.90, false},
     {1.50, 0.90, true},
     {1.25, 1.00, false},
   };
+  const StructuredProfile diff_drive_profiles[4] = {
+    {1.00, 0.35, false},
+    {0.75, 0.75, false},
+    {1.25, 0.65, true},
+    {1.25, 0.85, false},
+  };
+  const bool is_diff_drive = params.motion_model == MppiMotionModel::DiffDrive;
+  const StructuredProfile * profiles = is_diff_drive ? diff_drive_profiles : ackermann_profiles;
   const bool has_latched_side = params.bypass_side != MppiBypassSide::Neutral;
   const std::size_t profile_index = has_latched_side ? sample : sample / 2;
   const StructuredProfile & profile = profiles[profile_index % 4];
   const double direction = has_latched_side ?
     static_cast<double>(params.bypass_side) :
     (sample % 2 == 0 ? 1.0 : -1.0);
-  const double intensity = profile.curvature_fraction;
+  const bool inplace_pivot = is_diff_drive && !has_latched_side && (profile_index % 4 == 3);
+  const double intensity = inplace_pivot ? 0.75 : profile.curvature_fraction;
   const bool s_curve = !has_latched_side && profile.s_curve;
   const double target_speed = minValue(
     params.vx_max, params.structured_min_vx * profile.speed_scale);
@@ -277,7 +294,7 @@ MPPI_HD inline void generateStructuredSample(
   for(std::size_t step = first_control_step; step < params.time_steps; ++step){
     const double dt = step == 0 ? params.controller_period : params.model_dt;
     const double warm_vx = step < warm_count ? warm[step].vx : 0.0;
-    const double requested_vx = maxValue(warm_vx, target_speed);
+    const double requested_vx = inplace_pivot ? 0.0 : maxValue(warm_vx, target_speed);
     const MppiControl vx_only = constrainDefault(
       params, previous, MppiControl{requested_vx, previous.wz}, dt);
     double phase_direction = direction;
@@ -306,7 +323,7 @@ MPPI_HD inline void generateStructuredSample(
     }
     const MppiControl requested{
       requested_vx,
-      phase_direction * intensity * ackermannLimit(params, vx_only.vx)};
+      phase_direction * intensity * yawRateLimit(params, vx_only.vx)};
     out[step] = constrainDefault(params, previous, requested, dt);
     previous = out[step];
   }
@@ -365,7 +382,7 @@ MPPI_HD inline void generateReverseSample(
       double requested_wz = 0.0;
       if(fabs(profile.curvature_fraction) > 1e-9 && vx_only.vx < -1e-6){
         requested_wz = profile.direction * profile.curvature_fraction *
-          ackermannLimit(params, vx_only.vx);
+          yawRateLimit(params, vx_only.vx);
       }
       out[step] = constrain(
         params, previous, MppiControl{target_speed, requested_wz}, dt,
@@ -376,7 +393,7 @@ MPPI_HD inline void generateReverseSample(
   }
 
   const double angular_noise_scale = params.wz_std > 1e-9 ?
-    minValue(1.0, ackermannLimit(params, ceiling) / params.wz_std) : 0.0;
+    minValue(1.0, yawRateLimit(params, ceiling) / params.wz_std) : 0.0;
   for(std::size_t step = first_control_step; step < params.time_steps; ++step){
     const double dt = step == 0 ? params.controller_period : params.model_dt;
     const MppiControl noise_value = noiseAt(
@@ -394,7 +411,7 @@ MPPI_HD inline void generateReverseSample(
       params, previous, MppiControl{requested_vx, requested_wz}, dt,
       -ceiling, high);
     const double baseline_wz = constrainYawRate(
-      previous.wz, previous.wz, params.az_max * dt, ackermannLimit(params, out[step].vx));
+      previous.wz, previous.wz, params.az_max * dt, yawRateLimit(params, out[step].vx));
     energy += angularNoiseEnergy(
       params.gamma, params.wz_std, previous.wz, out[step].wz, baseline_wz);
     previous = out[step];

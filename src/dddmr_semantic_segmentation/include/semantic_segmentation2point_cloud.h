@@ -31,9 +31,9 @@
 #include <opencv2/opencv.hpp>
 
 // sync mask and depth
-#include <message_filters/subscriber.h>
-#include <message_filters/synchronizer.h>
-#include <message_filters/sync_policies/approximate_time.h>
+#include <message_filters/subscriber.hpp>
+#include <message_filters/synchronizer.hpp>
+#include <message_filters/sync_policies/approximate_time.hpp>
 
 // chrono_literals handles user-defined time durations (e.g. 500ms) 
 using namespace std::chrono_literals;
@@ -54,8 +54,8 @@ class SemanticSegmentation2PointCloud : public rclcpp::Node
     std::shared_ptr<message_filters::Synchronizer<MaskDepthSyncPolicy>> syncApproximate_;
     
     void cbCameraInfo(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
-    void cbMaskDepthImg(const sensor_msgs::msg::Image::SharedPtr mask,
-                    const sensor_msgs::msg::Image::SharedPtr depth);
+    void cbMaskDepthImg(const sensor_msgs::msg::Image::ConstSharedPtr & mask,
+                    const sensor_msgs::msg::Image::ConstSharedPtr & depth);
 
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_camera_sub_;
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr depth_camera_info_sub_;

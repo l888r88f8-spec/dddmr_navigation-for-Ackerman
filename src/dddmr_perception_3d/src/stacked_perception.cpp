@@ -29,6 +29,7 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include <perception_3d/stacked_perception.h>
+#include <cstdint>
 
 #include <algorithm>
 #include <atomic>

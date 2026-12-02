@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.5)
 project(local_planner)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
@@ -28,6 +32,7 @@ find_package(trajectory_generators REQUIRED)
 find_package(dddmr_sys_core REQUIRED)
 
 find_package(PCL REQUIRED)
+find_package(Eigen3 REQUIRED)
 
 # Optional CUDA backend. When nvcc is absent the always-built stub fails closed
 # with an explicit error instead of silently executing the CPU path. CUDA
@@ -37,8 +42,27 @@ set(MPPI_CUDA_AVAILABLE FALSE)
 if(MPPI_ENABLE_CUDA)
   find_package(CUDAToolkit QUIET)
   if(CUDAToolkit_FOUND)
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-      set(CMAKE_CUDA_ARCHITECTURES 87)
+    if(NOT CMAKE_CUDA_ARCHITECTURES)
+      find_program(_mppi_nvidia_smi nvidia-smi)
+      if(_mppi_nvidia_smi)
+        execute_process(
+          COMMAND ${_mppi_nvidia_smi} --query-gpu=compute_cap --format=csv,noheader
+          OUTPUT_VARIABLE _mppi_gpu_caps
+          ERROR_QUIET
+          RESULT_VARIABLE _mppi_smi_rc
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(_mppi_smi_rc EQUAL 0 AND _mppi_gpu_caps MATCHES "([0-9]+)\\.([0-9]+)")
+          set(CMAKE_CUDA_ARCHITECTURES "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
+        endif()
+      endif()
+      if(NOT CMAKE_CUDA_ARCHITECTURES)
+        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
+          set(CMAKE_CUDA_ARCHITECTURES "87;110")
+        else()
+          set(CMAKE_CUDA_ARCHITECTURES 87)
+        endif()
+      endif()
     endif()
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
@@ -84,6 +108,7 @@ set(dependencies
 include_directories(
   include
   ${PCL_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIRS}
   ${dddmr_sys_core_INCLUDE_DIRS}
 )
 
@@ -128,6 +153,7 @@ target_include_directories(local_planner_mppi_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIRS}
 )
 target_link_libraries(local_planner_mppi_controller
   ${PCL_LIBRARIES}

@@ -362,7 +362,7 @@ public:
       return false;
     }
     if(!(params.model_dt > 0.0) || !(params.controller_period > 0.0) ||
-      !(params.wheelbase > 0.0))
+      (params.motion_model == MppiMotionModel::Ackermann && !(params.wheelbase > 0.0)))
     {
       error = "candidate generation received non-positive dt or wheelbase";
       return false;

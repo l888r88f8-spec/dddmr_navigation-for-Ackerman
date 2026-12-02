@@ -1,4 +1,5 @@
 #include "dddmr_trt/yolov8.h"
+#include <algorithm>
 #include <opencv2/cudaimgproc.hpp>
 
 YoloV8::YoloV8(const std::string &onnxModelPath, const std::string &trtModelPath, const YoloV8Config &config)

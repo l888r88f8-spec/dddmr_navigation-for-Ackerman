@@ -4,7 +4,7 @@
     global_frame: "map"
     robot_base_frame: "base_link"
     sensor_frame: "hesai_lidar"
-    input_cloud_topic: "/lio_sam/localization/current_lidar"    # 定位去畸变全量雷达点云（map 系）
+    input_cloud_topic: "/localization/current_lidar"    # 定位去畸变全量雷达点云（map 系）
     preprocessed_cloud_topic: "/local_grid/obstacle_cloud"       # 局部栅格（CUDA/CPU统一）输出非地面障碍点云
     map_topic: "mapcloud"
     ground_topic: "mapground"

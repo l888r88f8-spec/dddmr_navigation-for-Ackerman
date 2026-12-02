@@ -29,12 +29,14 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 #include <perception_3d/multilayer_spinning_lidar.h>
+#include <cstdint>
 
 #include <algorithm>
 #include <cmath>
 #include <set>
 #include <tuple>
 
+#include <pcl/common/io.h>
 #include <pcl/filters/filter.h>
 #include <perception_3d/cloud_preprocessor.h>
 #include <perception_3d/parameter_utils.h>
@@ -382,8 +384,22 @@ void MultiLayerSpinningLidar::cbPreprocessed(const sensor_msgs::msg::PointCloud2
       const auto timeout = rclcpp::Duration::from_seconds(0.05);
       body_to_sensor = gbl_utils_->tf2Buffer()->lookupTransform(
         gbl_utils_->getRobotFrame(), sensor_frame_, stamp, timeout);
-      global_to_body = gbl_utils_->tf2Buffer()->lookupTransform(
-        gbl_utils_->getGblFrame(), gbl_utils_->getRobotFrame(), stamp, timeout);
+      try{
+        global_to_body = gbl_utils_->tf2Buffer()->lookupTransform(
+          gbl_utils_->getGblFrame(), gbl_utils_->getRobotFrame(), stamp, timeout);
+      }
+      catch(const tf2::ExtrapolationException &){
+        const auto latest = gbl_utils_->tf2Buffer()->lookupTransform(
+          gbl_utils_->getGblFrame(), gbl_utils_->getRobotFrame(), tf2::TimePointZero);
+        const rclcpp::Time latest_stamp(latest.header.stamp, stamp.get_clock_type());
+        const double tf_delta = std::abs((stamp - latest_stamp).seconds());
+        if(latest_stamp.nanoseconds() <= 0 || !std::isfinite(tf_delta) ||
+          tf_delta > expected_sensor_time_)
+        {
+          throw;
+        }
+        global_to_body = latest;
+      }
     }
   }
   catch(const tf2::TransformException & error){
@@ -392,6 +408,8 @@ void MultiLayerSpinningLidar::cbPreprocessed(const sensor_msgs::msg::PointCloud2
     return;
   }
   if(!IsCloudStampFresh(msg.header.stamp, clock_->now(), expected_sensor_time_)){
+    RCLCPP_WARN_THROTTLE(node_->get_logger().get_child(name_), *clock_, 2000,
+      "Rejecting shared cloud after TF wait: acquisition timestamp is no longer fresh");
     return;
   }
   auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();

@@ -1,7 +1,8 @@
 #include "local_planner/mppi_gpu_local_grid_ros.h"
+#include <cstdint>
 
 #include <sensor_msgs/point_cloud2_iterator.hpp>
-#include <tf2/exceptions.h>
+#include <tf2/exceptions.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 
 #include <algorithm>

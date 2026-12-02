@@ -41,6 +41,7 @@
 #include <pcl/point_types.h>
 #include <pcl/point_cloud.h>
 /*voxel*/
+#include <pcl/filters/filter.h>
 #include <pcl/filters/voxel_grid.h>
 
 #include <cmath>
