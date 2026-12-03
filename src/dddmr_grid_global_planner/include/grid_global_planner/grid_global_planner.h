@@ -286,6 +286,7 @@ private:
     kGround = 0,
     kStatic = 1,
     kDynamic = 2,
+    kExternal = 3,
   };
 
   // One accepted normal plan. The cancellation token is shared with the search
@@ -559,6 +560,13 @@ private:
   rclcpp::Subscription<PointCloud2>::SharedPtr ground_subscription_;
   rclcpp::Subscription<PointCloud2>::SharedPtr static_subscription_;
   rclcpp::Subscription<PointCloud2>::SharedPtr dynamic_subscription_;
+  rclcpp::Subscription<PointCloud2>::SharedPtr external_subscription_;
+  rclcpp::TimerBase::SharedPtr external_expiry_timer_;
+  std::mutex external_source_mutex_;
+  std::string external_cloud_topic_;
+  double external_cloud_timeout_{0.5};
+  std::int64_t external_expiry_ns_{0};
+  std::int64_t external_stamp_ns_{0};
   rclcpp::Subscription<SourceObservationMsg>::SharedPtr
     source_observation_subscription_;
   rclcpp::TimerBase::SharedPtr expiry_timer_;
@@ -643,7 +651,7 @@ private:
 
   mutable std::mutex ingest_mutex_;
   std::condition_variable ingest_condition_;
-  std::array<IngestSlot, 3> ingest_slots_{};
+  std::array<IngestSlot, 4> ingest_slots_{};
   std::deque<FrozenSourceObservation> source_observation_queue_;
 
   // One-shot static map startup input. ROS callbacks only replace the latest

@@ -30,6 +30,7 @@ find_package(perception_3d REQUIRED)
 find_package(mpc_critics REQUIRED)
 find_package(trajectory_generators REQUIRED)
 find_package(dddmr_sys_core REQUIRED)
+find_package(dddmr_coop_msgs REQUIRED)
 
 find_package(PCL REQUIRED)
 find_package(Eigen3 REQUIRED)
@@ -103,6 +104,7 @@ set(dependencies
   mpc_critics
   trajectory_generators
   dddmr_sys_core
+  dddmr_coop_msgs
 )
 
 include_directories(
@@ -173,6 +175,7 @@ enable_default_optimized_runtime(local_planner_mppi_controller)
 # local_planner
 add_library(local_planner SHARED
   src/local_planner.cpp
+  src/coop_inputs.cpp
   src/mppi_gpu_local_grid_ros.cpp
 )
 target_link_libraries(local_planner

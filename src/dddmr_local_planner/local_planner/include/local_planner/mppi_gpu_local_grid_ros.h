@@ -40,6 +40,7 @@ struct MppiGpuLocalGridRosConfig
 struct MppiGpuLocalGridPlanarSnapshot
 {
   bool valid = false;
+  bool perception_unavailable = false;
   std::uint64_t sequence = 0;
   double stamp_sec = 0.0;
   Eigen::Isometry3d map_from_base{Eigen::Isometry3d::Identity()};

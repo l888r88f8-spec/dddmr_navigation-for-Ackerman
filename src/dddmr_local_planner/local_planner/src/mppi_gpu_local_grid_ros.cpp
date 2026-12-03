@@ -417,19 +417,21 @@ bool MppiGpuLocalGridRosAdapter::acquirePlanarSnapshot(
     return false;
   }
   if(status_.frames_processed == 0 || scene_sequence_ == 0){
+    out_snapshot.perception_unavailable = true;
     error = "GPU local grid has not processed a cloud frame yet";
     return false;
   }
-  if(now_ros_sec > 0.0 && std::isfinite(now_ros_sec)){
-    const double age = now_ros_sec - status_.last_stamp_sec;
-    if(!std::isfinite(age) || age > config_.max_stamp_age_sec){
-      error = "GPU local grid scene is stale";
-      return false;
-    }
-    if(age < -0.25){
-      error = "GPU local grid scene stamp is too far in the future";
-      return false;
-    }
+  if(!std::isfinite(now_ros_sec) || now_ros_sec <= 0.0){
+    out_snapshot.perception_unavailable = true;
+    error = "ROS time is unavailable";
+    return false;
+  }
+  const double age = now_ros_sec - status_.last_stamp_sec;
+  if(!std::isfinite(age) || age > config_.max_stamp_age_sec || age < -0.25){
+    out_snapshot.perception_unavailable = true;
+    error = age < -0.25 ? "GPU local grid scene stamp is too far in the future" :
+      "GPU local grid scene is stale";
+    return false;
   }
   if(!last_map_from_base_.matrix().allFinite()){
     error = "GPU local grid base pose is non-finite";

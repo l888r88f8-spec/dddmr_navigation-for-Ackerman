@@ -76,6 +76,7 @@
 
 //@planner state
 #include <dddmr_sys_core/dddmr_enum_states.h>
+#include <dddmr_coop_msgs/msg/mppi_safety_scale.hpp>
 #include <dddmr_sys_core/route_tracking_controller.h>
 
 #include <cstddef>
@@ -367,7 +368,7 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
         const ControllerContext & context,
         local_planner::MppiPlanarScene * scene,
         std::string * reason) const;
-      bool composeMppiGpuLocalGridScene(
+      dddmr_sys_core::PlannerState composeMppiGpuLocalGridScene(
         local_planner::MppiPlanarScene * scene,
         std::string * reason) const;
       local_planner::MppiLateralOccupancyProfile measureMppiLateralOccupancyForObstacleCloud(
@@ -461,6 +462,25 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       MppiTimingWindow mppi_timing_window_;
 
       local_planner::MppiCriticManager mppi_critic_manager_;
+      local_planner::MppiCriticConfig nominal_critics_;
+      mutable std::mutex coop_input_mutex_;
+      rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr coop_cloud_sub_;
+      rclcpp::Subscription<dddmr_coop_msgs::msg::MppiSafetyScale>::SharedPtr coop_scale_sub_;
+      std::vector<MppiGpuPoint3f> coop_points_;
+      dddmr_coop_msgs::msg::MppiSafetyScale coop_scale_;
+      double coop_cloud_stamp_{0.0};
+      std::chrono::steady_clock::time_point coop_cloud_received_{};
+      std::chrono::steady_clock::time_point coop_scale_received_{};
+      double coop_obstacle_timeout_{0.5};
+      double coop_speed_scale_{1.0};
+      double coop_margin_scale_{1.0};
+      double coop_penalty_scale_{1.0};
+      void initializeCoopInputs(const std::string & global_frame);
+      std::vector<MppiGpuPoint3f> coopObstacles() const;
+      bool applyCoopSafetyScale();
+      bool mergeCoopObstacles(
+        const std::vector<MppiGpuPoint3f> & points, const MppiPlanarFrame & frame,
+        MppiPlanarObstacleGrid & grid, std::string * reason) const;
       // Reusable CUDA objects. The const scoring helpers upload scene data
       // once per pinned cycle and reuse these instances for every candidate
       // batch/attempt; the caches hold the owning shared_ptr, not a bare

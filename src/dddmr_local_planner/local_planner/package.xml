@@ -33,6 +33,7 @@
   <depend>mpc_critics</depend>
   <depend>trajectory_generators</depend>
   <depend>dddmr_sys_core</depend>
+  <depend>dddmr_coop_msgs</depend>
 
   <test_depend>ament_lint_common</test_depend>
   <test_depend>ament_lint_auto</test_depend>

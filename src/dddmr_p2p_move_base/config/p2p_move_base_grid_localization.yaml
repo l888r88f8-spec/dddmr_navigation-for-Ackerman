@@ -61,7 +61,7 @@ global_plan_manager:
 grid_global_planner:
   ros__parameters:
     enable_detail_log: false                                                      # 沿用原参数名；true 输出 INFO 日志，false 仅保留 WARN/ERROR。
-    raw_route_backend: hybrid_a_star                                              # 栅格后端 graph_a_star / hybrid_a_star
+    raw_route_backend: graph_a_star                                               # 栅格后端 graph_a_star（默认差速车） / hybrid_a_star（ackermann由profile切换）
     ros:
       enable_perception_export: true                                             # 同进程感知快照导出；静态演示保持关闭。
 
@@ -258,7 +258,7 @@ local_planner:
       vx_std: 0.2                                                                # 线速度高斯噪声标准差
       wz_std: 0.40                                                               # 双轮差速角速度噪声标准差，支持原地转向与大曲率绕障
       vx_min: 0.0                                                                # 双轮差速前向最小线速度（允许 0 速原地转向）
-      vx_max: 2.0                                                                # 空旷直线路段速度上限（m/s），实际速度由轨迹优化决定
+      vx_max: 1.5                                                                # 双轮差速车前向速度上限（m/s）
       goal_slowdown_distance: 0.3                                                # 距终点该距离内线速度上限从 vx_max 线性降到 vx_min；0 关闭
       reverse_recovery_enabled: true                                             # 前进不可行时，按后退后能否完整绕障选择退让路线
       reverse_max_speed: 0.35                                                    # 倒车速度上限（m/s）
@@ -288,8 +288,6 @@ local_planner:
         blind_ttl: 3.5                                                           # 盲区障碍保留时间（s）
         base_contact_height: 0.22                                                # 车体离地参考高度（m）
         max_ground_slope_deg: 38.0                                               # 可通行坡道上限（deg）
-        obstacle_min_height: 0.15                                                # 相对局部地面最小障碍高度（m）
-        obstacle_max_height: 1.50                                                # 相对局部地面最大障碍高度（m）
         min_obstacle_neighbors: 1                                                # 3D 障碍点最小邻域支持数
         polar_num_sectors: 180                                                   # 极坐标地面分割扇区数
         polar_bin_size: 0.10                                                     # 极坐标地面分割径向步长（m）
@@ -312,7 +310,7 @@ local_planner:
       GoalCritic:
         cost_weight: 5.0                                                         # 近目标位置收敛权重
         cost_power: 1
-        threshold_to_consider: 0.3                                               # 路径剩余长度小于该值时启用
+        threshold_to_consider: 1.2                                               # 路径剩余长度小于该值时启用（默认差速车；ackermann由profile覆盖）
 
       GoalAngleCritic:
         cost_weight: 3.0                                                         # 近目标朝向收敛权重

@@ -49,6 +49,9 @@ def configure_vehicle(context, config_path, pcl_config_path=None):
     ns = normalize_namespace(context.launch_configurations.get('namespace', ''))
     robot = context.launch_configurations.get('robot', 'configured')
     vehicle_names = ('diff_drive', 'ackermann')
+    cooperative = context.launch_configurations.get('cooperative', 'false') == 'true'
+    if cooperative and ns not in vehicle_names:
+        raise ValueError('Cooperative navigation requires a vehicle namespace.')
     if ns in vehicle_names:
         if robot not in ('configured', ns):
             raise ValueError(f'Robot {robot!r} does not match namespace {ns!r}.')
@@ -59,6 +62,8 @@ def configure_vehicle(context, config_path, pcl_config_path=None):
 
     settings = yaml.safe_load(Path(config_path.perform(context)).read_text(encoding='utf-8'))
     planner = LaunchConfiguration('planner').perform(context)
+    if cooperative and planner != 'grid':
+        raise ValueError('Cooperative navigation requires the grid planner.')
     global_section = 'grid_global_planner' if planner == 'grid' else 'global_planner'
 
     if robot != 'configured':
@@ -92,6 +97,13 @@ def configure_vehicle(context, config_path, pcl_config_path=None):
             'map_topic': 'mapcloud',
             'ground_topic': 'mapground',
         })
+        if cooperative:
+            settings['/**']['ros__parameters'].update({
+                'cmd_vel_topic': f'/{ns}/coop/cmd_vel_nav',
+                'recovery_cmd_vel_topic': f'/{ns}/coop/cmd_vel_nav',
+                'mppi_safety_scale_topic': f'/{ns}/coop/mppi_safety_scale',
+            })
+            settings['p2p_move_base']['ros__parameters']['use_twist_stamped'] = False
         if pcl_config_path is not None and Path(pcl_config_path).is_file():
             pcl_settings = yaml.safe_load(Path(pcl_config_path).read_text(encoding='utf-8')) or {}
             pcl_params = pcl_settings.get('pcl_publisher', {}).get('ros__parameters', {})
@@ -159,6 +171,8 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument('cooperative', default_value='false', choices=['false', 'true'],
+                              description='Route motion through the vehicle motion guard.'),
         DeclareLaunchArgument(
             'namespace',
             default_value='',

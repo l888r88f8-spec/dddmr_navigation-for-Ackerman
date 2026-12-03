@@ -1557,6 +1557,7 @@ public:
     for(int i = 0; i < 9; ++i){
       base_rel.r[i] = static_cast<float>(base_pose_map.rotation[i]);
     }
+    last_base_rel_ = base_rel;
 
     if(!checkCuda(cudaMemsetAsync(d_frame_miss_lo_, 0, n3 * sizeof(float), stream_),
         "clear frame_miss_lo", error) ||
@@ -1973,6 +1974,19 @@ public:
           if(host_obs[lidx] != 0u){
             const std::size_t slot = circularSlot(
               origin_ix_ + lx, origin_iy_ + ly, origin_iz_ + lz, wx, wy, wz);
+            const float px = (static_cast<float>(lx) + 0.5f) * static_cast<float>(res) -
+              last_base_rel_.tx;
+            const float py = (static_cast<float>(ly) + 0.5f) * static_cast<float>(res) -
+              last_base_rel_.ty;
+            const float pz = static_cast<float>(lz) * static_cast<float>(res) +
+              host_surf_z[slot] - last_base_rel_.tz;
+            const float plane_z =
+              last_base_rel_.r[2] * px + last_base_rel_.r[5] * py + last_base_rel_.r[8] * pz;
+            if(plane_z < static_cast<float>(config_.planar_min_z) ||
+               plane_z > static_cast<float>(config_.planar_max_z))
+            {
+              continue;
+            }
             obstacle_points.push_back(MppiGpuPoint3f{
               static_cast<float>(ox_w + (static_cast<double>(lx) + 0.5) * res),
               static_cast<float>(oy_w + (static_cast<double>(ly) + 0.5) * res),
@@ -2042,6 +2056,7 @@ private:
   bool has_origin_ = false;
   bool has_stamp_ = false;
   bool has_valid_scene_ = false;
+  GpuPose3f last_base_rel_{};
   int origin_ix_ = 0;
   int origin_iy_ = 0;
   int origin_iz_ = 0;

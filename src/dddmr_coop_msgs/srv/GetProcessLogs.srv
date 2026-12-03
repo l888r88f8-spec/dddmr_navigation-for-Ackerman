@@ -1,0 +1,6 @@
+string target
+uint32 max_lines
+---
+bool ok
+string message
+string[] lines

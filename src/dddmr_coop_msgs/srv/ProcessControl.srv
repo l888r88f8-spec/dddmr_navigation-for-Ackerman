@@ -1,0 +1,9 @@
+string action
+string target
+string map_path
+string planner
+bool use_sim
+---
+bool ok
+string message
+ProcessTargetState state

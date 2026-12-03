@@ -764,8 +764,12 @@ void Local_Planner::initial(
     get_double_param("mppi.gpu_local_grid.max_ground_slope_deg", 38.0);
   mppi_gpu_local_grid_config_.grid.obstacle_min_height =
     get_double_param("mppi.gpu_local_grid.obstacle_min_height", 0.15);
+  const double derived_obstacle_max_height = std::max(
+    mppi_gpu_local_grid_config_.grid.obstacle_min_height + 0.05,
+    mppi_gpu_local_grid_config_.grid.planar_max_z +
+      mppi_gpu_local_grid_config_.grid.base_contact_height + 0.50);
   mppi_gpu_local_grid_config_.grid.obstacle_max_height =
-    get_double_param("mppi.gpu_local_grid.obstacle_max_height", 1.50);
+    get_double_param("mppi.gpu_local_grid.obstacle_max_height", derived_obstacle_max_height);
   mppi_gpu_local_grid_config_.grid.min_obstacle_neighbors =
     std::max(0, get_int_param("mppi.gpu_local_grid.min_obstacle_neighbors", 1));
   mppi_gpu_local_grid_config_.grid.polar_num_sectors = std::clamp(
@@ -873,6 +877,8 @@ void Local_Planner::initial(
   mppi_critic_config.prefer_forward.threshold_to_consider =
     get_double_param("mppi.PreferForwardCritic.threshold_to_consider", mppi_critic_config.prefer_forward.threshold_to_consider);
   mppi_critic_manager_.setConfig(mppi_critic_config);
+  nominal_critics_ = mppi_critic_config;
+  initializeCoopInputs(configured_global_frame);
 
   if(controller_backend_ == "mppi"){
     RCLCPP_DEBUG(
@@ -1517,6 +1523,9 @@ bool Local_Planner::composeMppiTiltedPlaneScene(
       return false;
     }
   }
+  if(!mergeCoopObstacles(coopObstacles(), frame, scene->grid, reason)){
+    return false;
+  }
   if(mppi_controller_.config().compute_backend == MppiComputeBackend::Cuda){
     const auto started = std::chrono::steady_clock::now();
     buildMppiPlanarDistanceField(
@@ -1524,6 +1533,7 @@ bool Local_Planner::composeMppiTiltedPlaneScene(
     scene->distance_field_build_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - started).count();
   }
+  scene->filtered_obstacle_points = scene->grid.point_count;
   populateMppiPlanarPathOccupancy(scene);
   // A fresh identity per successfully composed cycle. The CUDA planar upload
   // cache keys on this, so an attitude-only change still refreshes the device
@@ -1532,7 +1542,7 @@ bool Local_Planner::composeMppiTiltedPlaneScene(
   return true;
 }
 
-bool Local_Planner::composeMppiGpuLocalGridScene(
+dddmr_sys_core::PlannerState Local_Planner::composeMppiGpuLocalGridScene(
   MppiPlanarScene * scene,
   std::string * reason) const
 {
@@ -1543,14 +1553,14 @@ bool Local_Planner::composeMppiGpuLocalGridScene(
     if(reason != nullptr){
       *reason = "gpu_local_grid scene output is null";
     }
-    return false;
+    return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
   }
   *scene = MppiPlanarScene{};
   if(!mppi_gpu_local_grid_shadow_){
     if(reason != nullptr){
       *reason = "gpu_local_grid adapter is not created";
     }
-    return false;
+    return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
   }
 
   MppiCudaObstacles * cuda_obs_ptr = nullptr;
@@ -1564,22 +1574,39 @@ bool Local_Planner::composeMppiGpuLocalGridScene(
         *reason = "CUDA obstacle backend unavailable: " +
           (cuda_reason.empty() ? std::string("unknown reason") : cuda_reason);
       }
-      return false;
+      return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
     }
     cuda_obs_ptr = mppi_cuda_obstacles_.get();
   }
 
+  const auto external = coopObstacles();
+  bool has_near_external = !external.empty();
+  if(has_near_external && !global_frame_.empty() && trans_gbl2b_.header.frame_id == global_frame_){
+    const auto & pos = trans_gbl2b_.transform.translation;
+    if(std::isfinite(pos.x) && std::isfinite(pos.y)){
+      const double gate_radius = mppi_gpu_local_grid_config_.grid.max_range + 2.0;
+      const double gate_sq = gate_radius * gate_radius;
+      has_near_external = std::any_of(external.begin(), external.end(),
+        [&](const MppiGpuPoint3f & pt) {
+          const double dx = pt.x - pos.x;
+          const double dy = pt.y - pos.y;
+          return std::isfinite(dx) && std::isfinite(dy) && (dx * dx + dy * dy <= gate_sq);
+        });
+    }
+  }
+  auto * native_device_grid = has_near_external ? nullptr : cuda_obs_ptr;
   MppiGpuLocalGridPlanarSnapshot snapshot;
   std::string snap_error;
   const double now_sec = clock_ ? clock_->now().seconds() : 0.0;
   if(!mppi_gpu_local_grid_shadow_->acquirePlanarSnapshot(
-      cuda_obs_ptr, mppi_cuda_gpu_grid_sequence_, now_sec, snapshot, snap_error))
+      native_device_grid, mppi_cuda_gpu_grid_sequence_, now_sec, snapshot, snap_error))
   {
     if(reason != nullptr){
       *reason = snap_error.empty() ?
         std::string("failed to acquire gpu_local_grid snapshot") : snap_error;
     }
-    return false;
+    return snapshot.perception_unavailable ? dddmr_sys_core::PERCEPTION_MALFUNCTION :
+      dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
   }
 
   const auto frame = makeMppiPlanarFrame(snapshot.map_from_base);
@@ -1587,10 +1614,13 @@ bool Local_Planner::composeMppiGpuLocalGridScene(
     if(reason != nullptr){
       *reason = "gpu_local_grid frozen transform is not a finite rigid transform";
     }
-    return false;
+    return dddmr_sys_core::TF_FAIL;
   }
   if(!validateMppiPlanarBodyEnvelope(robot_cuboid_vertices_, reason)){
-    return false;
+    return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
+  }
+  if(has_near_external && !mergeCoopObstacles(external, frame, snapshot.host_grid, reason)){
+    return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
   }
 
   if(!buildMppiTiltedPlaneSceneFromGrid(
@@ -1602,17 +1632,29 @@ bool Local_Planner::composeMppiGpuLocalGridScene(
       scene,
       reason))
   {
-    return false;
+    return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
+  }
+  scene->distance_field_build_ms = 0.0;
+  if(native_device_grid == nullptr &&
+    mppi_controller_.config().compute_backend == MppiComputeBackend::Cuda)
+  {
+    const auto started = std::chrono::steady_clock::now();
+    buildMppiPlanarDistanceField(
+      scene->grid, mppi_critic_manager_.config().obstacles.inflation_radius);
+    scene->distance_field_build_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - started).count();
   }
   populateMppiPlanarPathOccupancy(scene);
-  scene->distance_field_build_ms = 0.0;
   scene->identity = ++mppi_tilted_plane_scene_sequence_;
-  scene->device_scene_prebound = (cuda_obs_ptr != nullptr);
-  if(cuda_obs_ptr != nullptr){
+  scene->device_scene_prebound = (native_device_grid != nullptr);
+  if(native_device_grid != nullptr){
     mppi_cuda_planar_scene_identity_ = scene->identity;
     mppi_cuda_gpu_grid_sequence_ = snapshot.sequence;
   }
-  return true;
+  else{
+    mppi_cuda_gpu_grid_sequence_ = 0;
+  }
+  return dddmr_sys_core::TRAJECTORY_FOUND;
 }
 
 nav_msgs::msg::Path Local_Planner::buildPathFromPlan(
@@ -3043,7 +3085,7 @@ MppiBypassSide Local_Planner::preferredMppiBypassSide(
 double Local_Planner::mppiSpeedCap(const double allowed_max_linear_speed) const
 {
   const auto & config = mppi_controller_.config();
-  double cruise_cap = config.vx_max;
+  double cruise_cap = config.vx_max * coop_speed_scale_;
   if(allowed_max_linear_speed > 0.0){
     cruise_cap = std::min(cruise_cap, allowed_max_linear_speed);
   }
@@ -4474,6 +4516,13 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   geometry_msgs::msg::Twist * cmd_vel)
 {
   const auto mppi_cycle_start = std::chrono::steady_clock::now();
+  if(applyCoopSafetyScale()){
+    if(cmd_vel != nullptr){
+      *cmd_vel = geometry_msgs::msg::Twist{};
+    }
+    RCLCPP_WARN_THROTTLE(get_logger(), *clock_, 2000, "Cooperative safety stop requested");
+    return dddmr_sys_core::PERCEPTION_MALFUNCTION;
+  }
   // Fail closed: an invalid environment selector must never silently continue
   // with the legacy point cloud backend.
   if(!mppi_environment_backend_error_.empty()){
@@ -4592,7 +4641,8 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   if(mppi_environment_backend_ == MppiEnvironmentBackend::kTiltedPlane2D ||
      mppi_environment_backend_ == MppiEnvironmentBackend::kGpuLocalGrid)
   {
-    const auto stop_plane_cycle = [&](const std::string & reason) {
+    const auto stop_plane_cycle = [&](
+      dddmr_sys_core::PlannerState state, const std::string & reason) {
         if(mppi_directed_retreat_.active()){
           invalidateMppiDirectedRetreat();
         }
@@ -4610,16 +4660,19 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
           this->get_logger().get_child(name_), *clock_, 2000,
           "MPPI %s cycle rejected, stopping: %s",
           toString(mppi_environment_backend_), reason.c_str());
-        return dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
+        return state;
       };
     std::string plane_reason;
     const auto plane_build_start = std::chrono::steady_clock::now();
-    const bool composed =
-      (mppi_environment_backend_ == MppiEnvironmentBackend::kGpuLocalGrid) ?
-      composeMppiGpuLocalGridScene(&planar_scene, &plane_reason) :
-      composeMppiTiltedPlaneScene(context, &planar_scene, &plane_reason);
-    if(!composed){
-      return stop_plane_cycle(plane_reason);
+    auto scene_state = dddmr_sys_core::TRAJECTORY_FOUND;
+    if(mppi_environment_backend_ == MppiEnvironmentBackend::kGpuLocalGrid){
+      scene_state = composeMppiGpuLocalGridScene(&planar_scene, &plane_reason);
+    }
+    else if(!composeMppiTiltedPlaneScene(context, &planar_scene, &plane_reason)){
+      scene_state = dddmr_sys_core::ALL_TRAJECTORIES_FAIL;
+    }
+    if(scene_state != dddmr_sys_core::TRAJECTORY_FOUND){
+      return stop_plane_cycle(scene_state, plane_reason);
     }
     mppi_plane_build_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - plane_build_start).count();

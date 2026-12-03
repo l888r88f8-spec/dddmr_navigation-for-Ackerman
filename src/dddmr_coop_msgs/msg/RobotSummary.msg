@@ -1,0 +1,10 @@
+string robot_id
+bool online
+bool pose_valid
+geometry_msgs/PoseStamped pose
+uint8 role
+uint8 health_state
+float32 confidence
+float32 clock_skew_sec
+uint32 active_task_id
+uint32 completed_count

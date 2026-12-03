@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+from dddmr_coop_navigation.coordinator import main
+
+if __name__ == "__main__":
+    main()

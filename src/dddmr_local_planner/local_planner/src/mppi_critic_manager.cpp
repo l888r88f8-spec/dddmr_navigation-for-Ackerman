@@ -944,20 +944,34 @@ void MppiCriticManager::scorePathAngleCritic(
   }
 
   for(std::size_t i = 0; i < data.trajectories.size(); ++i){
-    if(data.trajectories[i].points.empty()){
+    const auto & points = data.trajectories[i].points;
+    if(points.empty()){
       continue;
     }
-    const auto & last = data.trajectories[i].points.back();
-    const double terminal_to_target = std::atan2(target.y - last.y, target.x - last.x);
-    result->scores[i].cost += poweredCost(
-      std::fabs(shortestAngularDistance(last.yaw, terminal_to_target)),
+    double cost_value = 0.0;
+    if(config_.path_angle.mode == 3){
+      double angle_sum = 0.0;
+      for(const auto & point : points){
+        const double dx = target.x - point.x;
+        const double dy = target.y - point.y;
+        const double desired_yaw =
+          (dx * dx + dy * dy) > (0.15 * 0.15) ? std::atan2(dy, dx) : target.yaw;
+        angle_sum += std::fabs(shortestAngularDistance(point.yaw, desired_yaw));
+      }
+      cost_value = angle_sum / static_cast<double>(points.size());
+    }
+    else{
+      const auto & last = points.back();
+      const double terminal_to_target = std::atan2(target.y - last.y, target.x - last.x);
+      cost_value = std::fabs(shortestAngularDistance(last.yaw, terminal_to_target));
+    }
+    const double term_cost = poweredCost(
+      cost_value,
       config_.path_angle.cost_weight,
       config_.path_angle.cost_power);
+    result->scores[i].cost += term_cost;
     if(i < result->term_costs.size()){
-      result->term_costs[i].path_angle += poweredCost(
-        std::fabs(shortestAngularDistance(last.yaw, terminal_to_target)),
-        config_.path_angle.cost_weight,
-        config_.path_angle.cost_power);
+      result->term_costs[i].path_angle += term_cost;
     }
   }
 }

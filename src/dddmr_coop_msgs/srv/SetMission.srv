@@ -1,0 +1,5 @@
+MissionTask[] tasks
+bool auto_start
+---
+bool ok
+string message

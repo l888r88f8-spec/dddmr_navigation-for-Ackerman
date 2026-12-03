@@ -1,12 +1,56 @@
 import os
+import tempfile
+from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable
+from launch.actions import (
+    DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler,
+    SetEnvironmentVariable, SetLaunchConfiguration,
+)
 from launch.conditions import IfCondition
+from launch.event_handlers import OnShutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+import yaml
+
+
+def _merge_nested_dict(target, overrides):
+    for parameter, value in overrides.items():
+        if isinstance(value, dict):
+            _merge_nested_dict(target.setdefault(parameter, {}), value)
+        else:
+            target[parameter] = value
+
+
+def configure_vehicle(context, config_path):
+    robot = LaunchConfiguration('robot').perform(context)
+    settings = yaml.safe_load(Path(config_path).read_text(encoding='utf-8'))
+    settings['/**']['ros__parameters'].update({
+        'robot_base_frame': f'{robot}/mapping_base_link',
+        'sensor_frame': f'{robot}/mapping_lidar_link',
+        'input_cloud_topic': '/pgo/current_lidar',
+        'odom_topic': f'/{robot}/odom',
+        'cmd_vel_topic': f'/{robot}/cmd_vel',
+    })
+    profiles_path = Path(config_path).with_name('mppi_vehicle_profiles.yaml')
+    mppi_profile = yaml.safe_load(profiles_path.read_text(encoding='utf-8'))[robot]['mppi']
+    mppi = settings['local_planner']['ros__parameters']['mppi']
+    for overrides in (mppi_profile['common'], mppi_profile.get('exploration', {})):
+        _merge_nested_dict(mppi, overrides)
+
+    directory = tempfile.TemporaryDirectory(prefix='dddmr_exploration_')
+    rewritten_config = Path(directory.name) / 'exploration.yaml'
+    rewritten_config.write_text(yaml.safe_dump(settings), encoding='utf-8')
+
+    def remove_config(_context):
+        directory.cleanup()
+
+    return [
+        RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=remove_config)])),
+        SetLaunchConfiguration('active_exploration_config', str(rewritten_config)),
+    ]
 
 
 def generate_launch_description():
@@ -41,6 +85,8 @@ def generate_launch_description():
         'rviz',
         'p2p_move_base_exploration.rviz',
     )
+    active_exploration_config = LaunchConfiguration(
+        'active_exploration_config', default=exploration_config)
 
     return LaunchDescription([
         DeclareLaunchArgument('robot', default_value='diff_drive',
@@ -64,6 +110,7 @@ def generate_launch_description():
             description='Path to the RViz configuration file.',
         ),
         SetEnvironmentVariable('RCUTILS_COLORIZED_OUTPUT', '1'),
+        OpaqueFunction(function=configure_vehicle, args=[exploration_config]),
 
         # 1. 近场 3D 地形与坡道可通行性分析 (/terrain_map)
         Node(
@@ -149,14 +196,14 @@ def generate_launch_description():
             }],
         ),
 
-        # 6. p2p_move_base 导航与 Ackermann CUDA MPPI 局部控制
+        # 6. p2p_move_base 导航与 CUDA MPPI 局部控制（按 robot 切换车型配置）
         Node(
             package='p2p_move_base',
             executable='p2p_move_base_node',
             output='screen',
             respawn=False,
             emulate_tty=True,
-            parameters=[exploration_config, {
+            parameters=[active_exploration_config, {
                 'use_sim_time': use_sim,
                 'robot_base_frame': mapping_base,
                 'sensor_frame': mapping_lidar,

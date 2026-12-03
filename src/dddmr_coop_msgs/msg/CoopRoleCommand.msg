@@ -1,0 +1,14 @@
+uint8 IDLE=0
+uint8 NORMAL_TASK=1
+uint8 ASSISTING=2
+uint8 ASSISTED=3
+uint8 DEGRADED_STOP=4
+builtin_interfaces/Time stamp
+uint8 role
+string peer_robot_id
+geometry_msgs/PoseStamped assist_target_pose
+float32 sector_half_angle_rad
+float32 sector_range_m
+uint64 authority_id
+uint64 lease_id
+bool recover

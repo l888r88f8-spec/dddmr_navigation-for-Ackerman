@@ -62,7 +62,10 @@ void RotateInPlaceBehavior::onInitialize(){
   
   clock_ = node_->get_clock();
 
-  cmd_vel_pub_ = node_->create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 1);
+  const auto topic = node_->has_parameter("recovery_cmd_vel_topic") ?
+    node_->get_parameter("recovery_cmd_vel_topic").as_string() :
+    node_->declare_parameter<std::string>("recovery_cmd_vel_topic", "cmd_vel");
+  cmd_vel_pub_ = node_->create_publisher<geometry_msgs::msg::Twist>(topic, 1);
   pub_trajectory_pose_array_ = node_->create_publisher<geometry_msgs::msg::PoseArray>(name_ + "_trajectory", 1);
 }
 

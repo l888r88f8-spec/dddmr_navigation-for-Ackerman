@@ -96,7 +96,7 @@ void P2PMoveBase::handle_accepted(const std::shared_ptr<rclcpp_action::ServerGoa
     current_handle_ = goal_handle;
   }
 
-  if(previous_handle && previous_handle != goal_handle){
+  if(previous_handle && previous_handle != goal_handle && !previous_handle->is_canceling()){
     RCLCPP_DEBUG(this->get_logger(), "An older goal is active, cancelling current one.");
     abortGoalBestEffort(previous_handle, "preempted by newer goal");
   }
@@ -358,7 +358,6 @@ void P2PMoveBase::handleExecutionException(
   }
 
   terminal_goal_reason_ = stopping ? "goal stopped" : "goal failed";
-  abortGoalBestEffort(goal_handle, stopping ? "navigation stopped" : "navigation execution failed");
   publishZeroVelocityBestEffort();
 
   try{
@@ -379,6 +378,7 @@ void P2PMoveBase::handleExecutionException(
   catch(...){
   }
 
+  abortGoalBestEffort(goal_handle, stopping ? "navigation stopped" : "navigation execution failed");
   clearCurrentHandleIf(goal_handle);
 }
 
@@ -610,16 +610,25 @@ void P2PMoveBase::executeCb(const std::shared_ptr<rclcpp_action::ServerGoalHandl
   route_manager_->resume();
   terminal_goal_reason_ = "goal failed";
   current_route_result_class_ = "unknown";
+  std::chrono::steady_clock::time_point next_recovery_cancel{};
 
   while(!shouldStopExecution()){
-
-    if(!goal_handle->is_active()){
-      
-      if(FSM_->isPhase(FSM::NavigationPhase::kRecoveryAction)){
-        RCLCPP_DEBUG(this->get_logger(), "navigation is in recovery action state, cancel recovery behaviors.");
+    const bool goal_active = goal_handle->is_active();
+    const bool goal_canceling = goal_handle->is_canceling();
+    if((!goal_active || goal_canceling) &&
+      FSM_->isPhase(FSM::NavigationPhase::kRecoveryAction) && is_recoverying_)
+    {
+      const auto now = std::chrono::steady_clock::now();
+      if(now >= next_recovery_cancel){
         cancelRecoveryBehaviorsBestEffort();
+        next_recovery_cancel = now + std::chrono::milliseconds(200);
       }
+      publishZeroVelocity();
+      r.sleep();
+      continue;
+    }
 
+    if(!goal_active){
       RCLCPP_DEBUG(this->get_logger(), "P2P move base preempted.");
       publishZeroVelocity();
       terminal_goal_reason_ = "goal preempted";
@@ -627,18 +636,12 @@ void P2PMoveBase::executeCb(const std::shared_ptr<rclcpp_action::ServerGoalHandl
       return;
     }
 
-    if(goal_handle->is_canceling()){
-
-      if(FSM_->isPhase(FSM::NavigationPhase::kRecoveryAction)){
-        RCLCPP_DEBUG(this->get_logger(), "navigation is in recovery action state, cancel recovery behaviors.");
-        cancelRecoveryBehaviorsBestEffort();
-      }
-
-      goal_handle->canceled(result);
-      RCLCPP_DEBUG(this->get_logger(), "P2P move base cancelled.");
+    if(goal_canceling){
       publishZeroVelocity();
       terminal_goal_reason_ = "goal canceled";
       route_manager_->stop("goal canceled");
+      goal_handle->canceled(result);
+      RCLCPP_DEBUG(this->get_logger(), "P2P move base cancelled.");
       return;
     }
 
@@ -686,10 +689,10 @@ void P2PMoveBase::executeCb(const std::shared_ptr<rclcpp_action::ServerGoalHandl
   else{
     RCLCPP_DEBUG(this->get_logger(), "navigation execution stopped because the ROS context is invalid");
   }
-  abortGoalBestEffort(goal_handle, "navigation stopped");
   publishZeroVelocityBestEffort();
   terminal_goal_reason_ = "goal stopped";
   route_manager_->stop(terminal_goal_reason_);
+  abortGoalBestEffort(goal_handle, "navigation stopped");
 }
 
 bool P2PMoveBase::executeCycle(const std::shared_ptr<rclcpp_action::ServerGoalHandle<dddmr_sys_core::action::PToPMoveBase>> goal_handle){

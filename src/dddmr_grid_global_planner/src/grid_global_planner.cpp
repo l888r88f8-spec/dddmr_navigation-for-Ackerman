@@ -697,6 +697,13 @@ GridGlobalPlanner::~GridGlobalPlanner()
     perception_timer_->cancel();
     perception_timer_.reset();
   }
+  if (external_expiry_timer_) {
+    external_expiry_timer_->cancel();
+    external_expiry_timer_.reset();
+  }
+  if (external_subscription_) {
+    external_subscription_.reset();
+  }
   if (source_observation_subscription_) {
     source_observation_subscription_.reset();
   }
@@ -1926,6 +1933,35 @@ void GridGlobalPlanner::CreateRosInterfaces()
         &GridGlobalPlanner::OnDynamicObstacleCloud, this,
         std::placeholders::_1));
   }
+  external_cloud_topic_ = GetStringParameter("external_obstacle_cloud_topic", "");
+  external_cloud_timeout_ = GetDoubleParameter("external_obstacle_timeout_sec", 0.5);
+  if (!std::isfinite(external_cloud_timeout_) || external_cloud_timeout_ <= 0.0 ||
+    external_cloud_timeout_ > 10.0)
+  {
+    throw std::invalid_argument("external_obstacle_timeout_sec must be in (0, 10]");
+  }
+  if (!external_cloud_topic_.empty()) {
+    external_subscription_ = create_subscription<PointCloud2>(
+      external_cloud_topic_, rclcpp::SensorDataQoS().keep_last(2),
+      [this](const PointCloud2::ConstSharedPtr msg) {
+        if (msg->width <= 256 && msg->height == 1 && msg->point_step >= 12 &&
+          msg->point_step <= 64 && msg->row_step == msg->width * msg->point_step &&
+          msg->data.size() == msg->row_step)
+        {
+          QueueFrozenCloud(CloudKind::kExternal, msg);
+        }
+      });
+    external_expiry_timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
+        std::lock_guard<std::mutex> lock(external_source_mutex_);
+        if (external_expiry_ns_ > 0 && SteadyNowNs() >= external_expiry_ns_ &&
+          map_worker_ && map_worker_->SubmitSourceRemoval(external_cloud_topic_).status ==
+          MapUpdateStatus::kAccepted)
+        {
+          external_expiry_ns_ = 0;
+          external_stamp_ns_ = 0;
+        }
+      });
+  }
   if (config_.offline.enabled) {
     // Static maps already use the global frame. Zero timestamps are valid;
     // no live-sensor freshness/TF filter applies to these latched inputs.
@@ -3000,6 +3036,39 @@ void GridGlobalPlanner::ProcessSourceCloud(
       nullptr);
     return;
   }
+  const bool external = kind == CloudKind::kExternal;
+  if (external && config_.offline.enabled &&
+    !static_map_ready_.load(std::memory_order_acquire))
+  {
+    return;
+  }
+  std::unique_lock<std::mutex> external_lock(external_source_mutex_, std::defer_lock);
+  int64_t remaining_ns = 0;
+  if (external) {
+    external_lock.lock();
+    const auto now_ns = get_clock()->now().nanoseconds();
+    const auto elapsed_ns = SteadyNowNs() - cloud.received_steady_ns;
+    const auto ttl_ns = static_cast<int64_t>(external_cloud_timeout_ * 1e9);
+    remaining_ns = ttl_ns - std::max(now_ns - stamp_ns, elapsed_ns);
+    if (now_ns <= 0 || stamp_ns - now_ns > 150000000 || remaining_ns <= 0 ||
+      cloud.message->header.frame_id != config_.global_frame ||
+      (external_stamp_ns_ > 0 && stamp_ns < external_stamp_ns_))
+    {
+      return;
+    }
+    if (cloud.message->width == 0) {
+      if (external_expiry_ns_ > 0 &&
+        map_worker_->SubmitSourceRemoval(external_cloud_topic_).status == MapUpdateStatus::kAccepted)
+      {
+        external_stamp_ns_ = 0;
+        external_expiry_ns_ = 0;
+      }
+      return;
+    }
+    if (stamp_ns == external_stamp_ns_) {
+      return;
+    }
+  }
   std::vector<Point3> points;
   if (!TransformCloudToMap(*cloud.message, stamp_ns, &points, &detail)) {
     PublishDiagnostics(
@@ -3033,8 +3102,9 @@ void GridGlobalPlanner::ProcessSourceCloud(
   }
 
   const std::string & source_id =
-    kind == CloudKind::kStatic ? config_.static_obstacle_cloud_topic :
-    config_.dynamic_obstacle_cloud_topic;
+    external ? external_cloud_topic_ :
+    (kind == CloudKind::kStatic ? config_.static_obstacle_cloud_topic :
+    config_.dynamic_obstacle_cloud_topic);
   SourceObservationSnapshot observation(
     source_id, config_.global_frame, cloud.sequence, LatestTerrainRevision(),
     stamp_ns, cloud.received_steady_ns, layer,
@@ -3044,6 +3114,10 @@ void GridGlobalPlanner::ProcessSourceCloud(
 
   const MapUpdateResult result =
     map_worker_->SubmitSource(std::move(observation));
+  if (external && result.status == MapUpdateStatus::kAccepted) {
+    external_stamp_ns_ = stamp_ns;
+    external_expiry_ns_ = SteadyNowNs() + remaining_ns;
+  }
   if (result.status != MapUpdateStatus::kAccepted) {
     PublishDiagnostics(
       0, 0, "map_input", "source_update_rejected",

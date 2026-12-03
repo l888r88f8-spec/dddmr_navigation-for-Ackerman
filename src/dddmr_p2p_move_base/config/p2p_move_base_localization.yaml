@@ -217,8 +217,7 @@ local_planner:
         blind_ttl: 3.5                                          # 盲区障碍保留时间（s）
         base_contact_height: 0.22                               # 车体离地参考高度（m）
         max_ground_slope_deg: 38.0                              # 可通行坡道上限（deg）
-        obstacle_min_height: 0.15                               # 相对局部地面最小障碍高度（m）
-        obstacle_max_height: 1.50                               # 相对局部地面最大障碍高度（m）
+        # 局部障碍高度统一由顶部 min_obstacle_height / marking_height（base_link 系）控制
         min_obstacle_neighbors: 1                               # 3D 障碍点最小邻域支持数
         polar_num_sectors: 180                                  # 极坐标地面分割扇区数
         polar_bin_size: 0.10                                    # 极坐标地面分割径向步长（m）

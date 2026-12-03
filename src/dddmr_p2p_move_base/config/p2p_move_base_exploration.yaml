@@ -131,7 +131,7 @@ local_planner:
       GoalCritic:
         cost_weight: 5.0
         cost_power: 1
-        threshold_to_consider: 0.5
+        threshold_to_consider: 1.2
 
       GoalAngleCritic:
         cost_weight: 3.0
@@ -178,8 +178,7 @@ local_planner:
         blind_ttl: 3.5
         base_contact_height: 0.22
         max_ground_slope_deg: 38.0
-        obstacle_min_height: 0.15
-        obstacle_max_height: 1.50
+        # 局部障碍高度统一由顶部 min_obstacle_height / marking_height（base_link 系）控制
         min_obstacle_neighbors: 1
         polar_num_sectors: 180
         polar_bin_size: 0.10

@@ -143,8 +143,8 @@ class P2PMoveBase : public rclcpp::Node {
     rclcpp_action::Client<dddmr_sys_core::action::RecoveryBehaviors>::SharedPtr recovery_behaviors_client_ptr_;
     void recovery_behaviors_client_goal_response_callback(const rclcpp_action::ClientGoalHandle<dddmr_sys_core::action::RecoveryBehaviors>::SharedPtr & goal_handle);
     void recovery_behaviors_client_result_callback(const rclcpp_action::ClientGoalHandle<dddmr_sys_core::action::RecoveryBehaviors>::WrappedResult & result);
-    bool is_recoverying_;
-    bool is_recoverying_succeed_;
+    std::atomic<bool> is_recoverying_;
+    std::atomic<bool> is_recoverying_succeed_;
     std::string recovery_action_name_;
     p2p_move_base::NavigationFaultPolicy navigation_fault_policy_;
     p2p_move_base::RuntimeBudgetMonitor runtime_budget_monitor_;

@@ -978,15 +978,28 @@ __device__ void scorePathAngle(
   if(trajectory.point_count == 0u) {
     return;
   }
-  const GpuPoint last = points[trajectory.point_offset + trajectory.point_count - 1u];
-  const double terminal_to_target = deviceAtan2(
-    target.y - last.y, target.x - last.x);
-  // The reference manager currently applies the same terminal-heading formula
-  // for every configured PathAngleCritic mode (0, 1, 2, ...).  Keep that exact
-  // behaviour here rather than inventing a mode-dependent cost.
-  (void)p.path_angle_mode;
+  double cost_value = 0.0;
+  if(p.path_angle_mode == 3) {
+    // DiffDrive trajectory-mean heading alignment: rewards prompt early turning
+    // rather than lazily waiting until the end of the horizon.
+    double angle_sum = 0.0;
+    for(unsigned int k = 0; k < trajectory.point_count; ++k) {
+      const GpuPoint point = points[trajectory.point_offset + k];
+      const double dx = target.x - point.x;
+      const double dy = target.y - point.y;
+      const double desired_yaw =
+        (dx * dx + dy * dy) > (0.15 * 0.15) ? deviceAtan2(dy, dx) : target.yaw;
+      angle_sum += deviceAbs(shortestAngularDistance(point.yaw, desired_yaw));
+    }
+    cost_value = angle_sum / static_cast<double>(trajectory.point_count);
+  } else {
+    const GpuPoint last = points[trajectory.point_offset + trajectory.point_count - 1u];
+    const double terminal_to_target = deviceAtan2(
+      target.y - last.y, target.x - last.x);
+    cost_value = deviceAbs(shortestAngularDistance(last.yaw, terminal_to_target));
+  }
   addPoweredCost(
-    deviceAbs(shortestAngularDistance(last.yaw, terminal_to_target)),
+    cost_value,
     p.path_angle_weight,
     p.path_angle_power,
     cost,

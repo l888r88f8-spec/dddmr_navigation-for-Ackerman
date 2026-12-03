@@ -265,21 +265,26 @@ MPPI_HD inline void generateStructuredSample(
     {1.50, 0.90, true},
     {1.25, 1.00, false},
   };
-  const StructuredProfile diff_drive_profiles[4] = {
-    {1.00, 0.35, false},
-    {0.75, 0.75, false},
+  const StructuredProfile diff_drive_profiles[5] = {
+    {1.00, 0.45, false},
+    {0.50, 0.90, false},
     {1.25, 0.65, true},
     {1.25, 0.85, false},
+    {1.50, 0.95, false},
   };
   const bool is_diff_drive = params.motion_model == MppiMotionModel::DiffDrive;
   const StructuredProfile * profiles = is_diff_drive ? diff_drive_profiles : ackermann_profiles;
+  const std::size_t profile_count = is_diff_drive ? 5u : 4u;
   const bool has_latched_side = params.bypass_side != MppiBypassSide::Neutral;
   const std::size_t profile_index = has_latched_side ? sample : sample / 2;
-  const StructuredProfile & profile = profiles[profile_index % 4];
+  const std::size_t slot = profile_index % profile_count;
+  const StructuredProfile & profile = profiles[slot];
   const double direction = has_latched_side ?
     static_cast<double>(params.bypass_side) :
     (sample % 2 == 0 ? 1.0 : -1.0);
-  const bool inplace_pivot = is_diff_drive && !has_latched_side && (profile_index % 4 == 3);
+  const bool decel_tight_turn = is_diff_drive && !has_latched_side && (slot == 1);
+  const bool inplace_pivot = is_diff_drive && !has_latched_side && (slot == 3);
+  const bool pivot_then_go = is_diff_drive && !has_latched_side && (slot == 4);
   const double intensity = inplace_pivot ? 0.75 : profile.curvature_fraction;
   const bool s_curve = !has_latched_side && profile.s_curve;
   const double target_speed = minValue(
@@ -291,13 +296,33 @@ MPPI_HD inline void generateStructuredSample(
     out[0] = measured_speed;
     first_control_step = 1;
   }
+  const std::size_t active_steps =
+    params.time_steps > first_control_step ? params.time_steps - first_control_step : 0u;
+  const std::size_t pivot_steps = (active_steps * 2u) / 5u;
   for(std::size_t step = first_control_step; step < params.time_steps; ++step){
     const double dt = step == 0 ? params.controller_period : params.model_dt;
+    const std::size_t rel_step = step - first_control_step;
     const double warm_vx = step < warm_count ? warm[step].vx : 0.0;
-    const double requested_vx = inplace_pivot ? 0.0 : maxValue(warm_vx, target_speed);
+    double requested_vx =
+      decel_tight_turn ? target_speed : maxValue(warm_vx, target_speed);
+    double step_intensity = intensity;
+    double phase_direction = direction;
+    if(inplace_pivot){
+      requested_vx = 0.0;
+    }
+    else if(pivot_then_go){
+      if(rel_step < pivot_steps){
+        requested_vx = 0.0;
+        step_intensity = 0.95;
+      }
+      else{
+        requested_vx = maxValue(warm_vx, target_speed);
+        phase_direction = 0.0;
+        step_intensity = 0.0;
+      }
+    }
     const MppiControl vx_only = constrainDefault(
       params, previous, MppiControl{requested_vx, previous.wz}, dt);
-    double phase_direction = direction;
     if(has_latched_side){
       if(params.avoidance_stage == MppiAvoidanceStage::Bypass){
         switch(sample % 4){
@@ -316,14 +341,12 @@ MPPI_HD inline void generateStructuredSample(
         }
       }
     }
-    else if(s_curve && step - first_control_step >=
-      (params.time_steps - first_control_step) / 2)
-    {
+    else if(s_curve && rel_step >= active_steps / 2u){
       phase_direction = -direction;
     }
     const MppiControl requested{
       requested_vx,
-      phase_direction * intensity * yawRateLimit(params, vx_only.vx)};
+      phase_direction * step_intensity * yawRateLimit(params, vx_only.vx)};
     out[step] = constrainDefault(params, previous, requested, dt);
     previous = out[step];
   }

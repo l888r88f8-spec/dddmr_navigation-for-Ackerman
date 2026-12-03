@@ -1,0 +1,13 @@
+uint8 PENDING=0
+uint8 ACTIVE=1
+uint8 COMPLETED=2
+uint8 REASSIGNED=3
+uint8 FAILED=4
+uint8 CANCELED=5
+uint32 task_id
+geometry_msgs/PoseStamped target_pose
+string preferred_robot
+string assigned_robot
+uint8 status
+string[] failed_robots
+string note

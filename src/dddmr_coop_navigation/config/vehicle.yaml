@@ -1,0 +1,4 @@
+/**/process_agent:
+  ros__parameters:
+    map_root: /home/robot/map
+    default_map: hesai_sim2

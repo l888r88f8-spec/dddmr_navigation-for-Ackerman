@@ -1,0 +1,9 @@
+uint8 IDLE=0
+uint8 RUNNING=1
+uint8 PAUSED=2
+uint8 COMPLETED=3
+uint8 CANCELED=4
+builtin_interfaces/Time stamp
+uint8 mission_status
+RobotSummary[] vehicles
+MissionTask[] tasks

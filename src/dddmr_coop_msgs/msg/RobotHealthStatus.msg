@@ -1,0 +1,12 @@
+uint8 HEALTHY=0
+uint8 DEGRADED=1
+uint8 LIDAR_LOST=2
+uint8 CAMERA_LOST=3
+uint8 COMMS_LOST=4
+builtin_interfaces/Time stamp
+string robot_id
+uint8 health_state
+float32 confidence
+float32 localization_residual
+float32 clock_skew_sec
+string reason

@@ -1,0 +1,44 @@
+version: v5.0
+participants:
+  - name: vehicle_shm
+    kind: local
+    domain: 26
+    transport: shm
+  - name: coordination_udp
+    kind: local
+    domain: 25
+    transport: udp
+allowlist:
+  - name: rt/tf
+  - name: rt/tf_static
+  - name: rt/clock
+  - name: rt/diagnostics
+  - name: rt/diff_drive/localization/odometry
+  - name: rt/diff_drive/global_path
+  - name: rt/diff_drive/best_trajectory
+  - name: rt/diff_drive/best_trajectory_probe
+  - name: rt/diff_drive/initialpose
+  - name: rt/diff_drive/goal_pose_3d
+  - name: rt/diff_drive/p2p_move_base/_action/feedback
+  - name: rt/diff_drive/p2p_move_base/_action/status
+  - name: rt/diff_drive/coop/assist_command
+  - name: rt/diff_drive/coop/motion_state
+  - name: rt/diff_drive/coop/health_status
+  - name: rt/diff_drive/coop/external_obstacles
+  - name: rt/diff_drive/coop/external_pose
+  - name: rt/diff_drive/coop/semantic_targets
+  - name: rt/diff_drive/coop/mppi_safety_scale
+  - name: rt/diff_drive/coop/cmd_vel_manual
+  - name: rt/diff_drive/process_agent/status
+  - name: rq/diff_drive/p2p_move_base/_action/send_goalRequest
+  - name: rr/diff_drive/p2p_move_base/_action/send_goalReply
+  - name: rq/diff_drive/p2p_move_base/_action/get_resultRequest
+  - name: rr/diff_drive/p2p_move_base/_action/get_resultReply
+  - name: rq/diff_drive/p2p_move_base/_action/cancel_goalRequest
+  - name: rr/diff_drive/p2p_move_base/_action/cancel_goalReply
+  - name: rq/diff_drive/process_agent/controlRequest
+  - name: rr/diff_drive/process_agent/controlReply
+  - name: rq/diff_drive/process_agent/get_logsRequest
+  - name: rr/diff_drive/process_agent/get_logsReply
+  - name: rq/diff_drive/coop/manual_navigationRequest
+  - name: rr/diff_drive/coop/manual_navigationReply

@@ -1,0 +1,44 @@
+version: v5.0
+participants:
+  - name: vehicle_shm
+    kind: local
+    domain: 27
+    transport: shm
+  - name: coordination_udp
+    kind: local
+    domain: 25
+    transport: udp
+allowlist:
+  - name: rt/tf
+  - name: rt/tf_static
+  - name: rt/clock
+  - name: rt/diagnostics
+  - name: rt/ackermann/localization/odometry
+  - name: rt/ackermann/global_path
+  - name: rt/ackermann/best_trajectory
+  - name: rt/ackermann/best_trajectory_probe
+  - name: rt/ackermann/initialpose
+  - name: rt/ackermann/goal_pose_3d
+  - name: rt/ackermann/p2p_move_base/_action/feedback
+  - name: rt/ackermann/p2p_move_base/_action/status
+  - name: rt/ackermann/coop/assist_command
+  - name: rt/ackermann/coop/motion_state
+  - name: rt/ackermann/coop/health_status
+  - name: rt/ackermann/coop/external_obstacles
+  - name: rt/ackermann/coop/external_pose
+  - name: rt/ackermann/coop/semantic_targets
+  - name: rt/ackermann/coop/mppi_safety_scale
+  - name: rt/ackermann/coop/cmd_vel_manual
+  - name: rt/ackermann/process_agent/status
+  - name: rq/ackermann/p2p_move_base/_action/send_goalRequest
+  - name: rr/ackermann/p2p_move_base/_action/send_goalReply
+  - name: rq/ackermann/p2p_move_base/_action/get_resultRequest
+  - name: rr/ackermann/p2p_move_base/_action/get_resultReply
+  - name: rq/ackermann/p2p_move_base/_action/cancel_goalRequest
+  - name: rr/ackermann/p2p_move_base/_action/cancel_goalReply
+  - name: rq/ackermann/process_agent/controlRequest
+  - name: rr/ackermann/process_agent/controlReply
+  - name: rq/ackermann/process_agent/get_logsRequest
+  - name: rr/ackermann/process_agent/get_logsReply
+  - name: rq/ackermann/coop/manual_navigationRequest
+  - name: rr/ackermann/coop/manual_navigationReply
