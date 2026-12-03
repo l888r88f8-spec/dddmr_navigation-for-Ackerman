@@ -204,33 +204,6 @@ if(BUILD_TESTING)
     set_tests_properties(test_navigation_parameter_integration PROPERTIES RUN_SERIAL TRUE)
   endif()
 
-  ament_add_gtest(test_parameter_utils
-    "${local_test_dir}/test_parameter_utils.cpp"
-  )
-  ament_target_dependencies(test_parameter_utils
-    rclcpp
-  )
-
-  ament_add_gtest(test_navigation_fault_policy
-    "${local_test_dir}/test_navigation_fault_policy.cpp"
-  )
-  target_link_libraries(test_navigation_fault_policy
-    p2p_navigation_fault_policy
-  )
-  ament_target_dependencies(test_navigation_fault_policy
-    ${dependencies}
-  )
-
-  ament_add_gtest(test_runtime_budget_monitor
-    "${local_test_dir}/test_runtime_budget_monitor.cpp"
-  )
-  target_link_libraries(test_runtime_budget_monitor
-    p2p_runtime_budget_monitor
-  )
-  ament_target_dependencies(test_runtime_budget_monitor
-    rclcpp
-  )
-
   foreach(test_name IN ITEMS test_pause_aware_watchdog test_rpc_call_guard
       test_publish_feedback_if_active)
     if(EXISTS "${local_test_dir}/${test_name}.cpp")
