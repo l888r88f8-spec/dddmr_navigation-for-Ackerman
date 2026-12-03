@@ -205,14 +205,14 @@ if(BUILD_TESTING)
   endif()
 
   ament_add_gtest(test_parameter_utils
-    test/test_parameter_utils.cpp
+    "${local_test_dir}/test_parameter_utils.cpp"
   )
   ament_target_dependencies(test_parameter_utils
     rclcpp
   )
 
   ament_add_gtest(test_navigation_fault_policy
-    test/test_navigation_fault_policy.cpp
+    "${local_test_dir}/test_navigation_fault_policy.cpp"
   )
   target_link_libraries(test_navigation_fault_policy
     p2p_navigation_fault_policy
@@ -222,7 +222,7 @@ if(BUILD_TESTING)
   )
 
   ament_add_gtest(test_runtime_budget_monitor
-    test/test_runtime_budget_monitor.cpp
+    "${local_test_dir}/test_runtime_budget_monitor.cpp"
   )
   target_link_libraries(test_runtime_budget_monitor
     p2p_runtime_budget_monitor

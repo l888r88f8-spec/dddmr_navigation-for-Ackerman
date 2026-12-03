@@ -79,6 +79,10 @@ install(DIRECTORY
 )
 
 # Install Python executables
+set(image_test "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/dddmr_semantic_segmentation/ddrnet_image_test.py")
+if(EXISTS "${image_test}")
+  install(FILES "${image_test}" DESTINATION share/${PROJECT_NAME}/scripts)
+endif()
 install(PROGRAMS
   scripts/ddrnet_ros_img_sub.py
   DESTINATION lib/${PROJECT_NAME}
