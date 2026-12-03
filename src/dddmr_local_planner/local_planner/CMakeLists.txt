@@ -217,7 +217,11 @@ install(TARGETS
   RUNTIME DESTINATION bin
 )
 
-if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
+set(local_test_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/${PROJECT_NAME}")
+if(NOT IS_DIRECTORY "${local_test_dir}")
+  set(local_test_dir "${CMAKE_CURRENT_SOURCE_DIR}/test")
+endif()
+if(BUILD_TESTING AND EXISTS "${local_test_dir}/test_mppi_controller.cpp")
   find_package(ament_cmake_gtest REQUIRED)
 
   # Test-only cross-check against the authoritative driver conversion helper.
@@ -227,7 +231,7 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
     CACHE PATH "Optional Hunter driver include directory for cross-checks")
   if(EXISTS "${HUNTER_DRIVER_INCLUDE_DIR}/hunter_base/hunter_command.hpp")
     ament_add_gtest(test_driver_nav_geometry
-      test/test_driver_nav_geometry.cpp
+      "${local_test_dir}/test_driver_nav_geometry.cpp"
     )
     target_include_directories(test_driver_nav_geometry PRIVATE
       ${HUNTER_DRIVER_INCLUDE_DIR}
@@ -242,62 +246,62 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
   endif()
 
   ament_add_gtest(test_mppi_directed_retreat
-    test/test_mppi_directed_retreat.cpp
+    "${local_test_dir}/test_mppi_directed_retreat.cpp"
   )
   target_link_libraries(test_mppi_directed_retreat
     local_planner_mppi_controller
   )
 
   ament_add_gtest(test_mppi_controller
-    test/test_mppi_controller.cpp
+    "${local_test_dir}/test_mppi_controller.cpp"
   )
   target_link_libraries(test_mppi_controller
     local_planner_mppi_controller
   )
 
   ament_add_gtest(test_mppi_critic_manager
-    test/test_mppi_critic_manager.cpp
+    "${local_test_dir}/test_mppi_critic_manager.cpp"
   )
   target_link_libraries(test_mppi_critic_manager
     local_planner_mppi_controller
   )
   ament_add_gtest(test_mppi_cuda_backend
-    test/test_mppi_cuda_backend.cpp
+    "${local_test_dir}/test_mppi_cuda_backend.cpp"
   )
   target_link_libraries(test_mppi_cuda_backend
     local_planner_mppi_controller
   )
 
   ament_add_gtest(test_mppi_cuda_critics
-    test/test_mppi_cuda_critics.cpp
+    "${local_test_dir}/test_mppi_cuda_critics.cpp"
   )
   target_link_libraries(test_mppi_cuda_critics
     local_planner_mppi_controller
   )
 
   ament_add_gtest(test_mppi_cuda_obstacles
-    test/test_mppi_cuda_obstacles.cpp
+    "${local_test_dir}/test_mppi_cuda_obstacles.cpp"
   )
   target_link_libraries(test_mppi_cuda_obstacles
     local_planner_mppi_controller
   )
 
   ament_add_gtest(test_mppi_measured_travel
-    test/test_mppi_measured_travel.cpp
+    "${local_test_dir}/test_mppi_measured_travel.cpp"
   )
   target_link_libraries(test_mppi_measured_travel
     local_planner_mppi_controller
   )
 
   ament_add_gtest(test_mppi_environment_backend
-    test/test_mppi_environment_backend.cpp
+    "${local_test_dir}/test_mppi_environment_backend.cpp"
   )
   target_link_libraries(test_mppi_environment_backend
     local_planner_mppi_controller
   )
 
   ament_add_gtest(test_mppi_gpu_local_grid
-    test/test_mppi_gpu_local_grid.cpp
+    "${local_test_dir}/test_mppi_gpu_local_grid.cpp"
   )
   target_link_libraries(test_mppi_gpu_local_grid
     local_planner_mppi_controller
@@ -305,7 +309,7 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
   enable_default_optimized_runtime(test_mppi_gpu_local_grid)
 
   ament_add_gtest(test_mppi_gpu_local_grid_ros
-    test/test_mppi_gpu_local_grid_ros.cpp
+    "${local_test_dir}/test_mppi_gpu_local_grid_ros.cpp"
   )
   target_link_libraries(test_mppi_gpu_local_grid_ros
     local_planner
@@ -320,9 +324,9 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
   # the CPU 2-D query semantics. The repository test policy keeps this source
   # out of git, so a clean clone has no such file; skip the target rather than
   # failing configure.
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/test_mppi_tilted_plane.cpp")
+  if(EXISTS "${local_test_dir}/test_mppi_tilted_plane.cpp")
     ament_add_gtest(test_mppi_tilted_plane
-      test/test_mppi_tilted_plane.cpp
+      "${local_test_dir}/test_mppi_tilted_plane.cpp"
     )
     target_link_libraries(test_mppi_tilted_plane
       local_planner_mppi_controller
@@ -331,12 +335,12 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
   else()
     message(STATUS
       "Skipping test_mppi_tilted_plane: "
-      "test/test_mppi_tilted_plane.cpp is absent")
+      "${local_test_dir}/test_mppi_tilted_plane.cpp is absent")
   endif()
 
   # Diagnostic aggregated_pc publish-cache decision (header-only helper).
   ament_add_gtest(test_published_cloud_cache
-    test/test_published_cloud_cache.cpp
+    "${local_test_dir}/test_published_cloud_cache.cpp"
   )
   target_include_directories(test_published_cloud_cache PRIVATE
     include
@@ -348,7 +352,7 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
 
   # Diagnostic topic gate: publish only while a subscriber exists.
   ament_add_gtest(test_debug_publish
-    test/test_debug_publish.cpp
+    "${local_test_dir}/test_debug_publish.cpp"
   )
   target_include_directories(test_debug_publish PRIVATE
     include
@@ -358,7 +362,7 @@ if(BUILD_TESTING AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
   # the production controller/critic/classifier code against a synthetic world
   # and a bicycle model; it is not a hardware or ROS-stack validation.
   ament_add_gtest(test_mppi_bypass_simulation
-    test/test_mppi_bypass_simulation.cpp
+    "${local_test_dir}/test_mppi_bypass_simulation.cpp"
     TIMEOUT 900
   )
   target_link_libraries(test_mppi_bypass_simulation

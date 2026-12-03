@@ -31,9 +31,19 @@ htmlcov/
 *.o
 *.obj
 
-# Local test directories (existing tracked files remain tracked)
-**/test/
+# Local test files
+**/test/*
 **/tests/
+!/src/dddmr_p2p_move_base/test/test_navigation_launch_parameters.py
+!/src/dddmr_p2p_move_base/test/test_navigation_parameter_integration.py
+!/src/dddmr_p2p_move_base/test/test_namespace_relative_topics.py
+!/src/dddmr_p2p_move_base/test/test_dual_namespace_isolation.py
+!/src/dddmr_p2p_move_base/test/test_pause_aware_watchdog.cpp
+!/src/dddmr_p2p_move_base/test/test_p2p_move_base_config.cpp
+!/src/dddmr_p2p_move_base/test/test_rpc_call_guard.cpp
+!/src/dddmr_p2p_move_base/test/test_publish_feedback_if_active.cpp
+!/src/dddmr_p2p_move_base/test/test_execution_worker.cpp
+!/src/dddmr_local_planner/local_planner/test/test_*.cpp
 
 # Local CUDA validation outputs.
 .phase1_build/

@@ -178,31 +178,37 @@ ament_export_libraries(
 ament_export_dependencies(${dependencies})
 
 if(BUILD_TESTING)
-  find_package(ament_cmake_pytest REQUIRED)
-  ament_add_pytest_test(test_navigation_launch_parameters
-    test/test_navigation_launch_parameters.py
-    ENV PYTHONDONTWRITEBYTECODE=1
-  )
+  set(local_test_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/dddmr_p2p_move_base")
+  if(NOT IS_DIRECTORY "${local_test_dir}")
+    set(local_test_dir "${CMAKE_CURRENT_SOURCE_DIR}/test")
+  endif()
 
-  ament_add_pytest_test(test_navigation_parameter_integration
-    test/test_navigation_parameter_integration.py
-    ENV PYTHONDONTWRITEBYTECODE=1
-        ROS_DOMAIN_ID=187
-        ROS_LOCALHOST_ONLY=1
-        ROS_LOG_DIR=/tmp/dddmr_verify_ros_logs
-    TIMEOUT 180
-  )
-  set_tests_properties(test_navigation_parameter_integration PROPERTIES RUN_SERIAL TRUE)
+  if(EXISTS "${local_test_dir}/test_navigation_launch_parameters.py")
+    find_package(ament_cmake_pytest REQUIRED)
+    ament_add_pytest_test(test_navigation_launch_parameters
+      "${local_test_dir}/test_navigation_launch_parameters.py"
+      ENV PYTHONDONTWRITEBYTECODE=1
+    )
+  endif()
+
+  if(EXISTS "${local_test_dir}/test_navigation_parameter_integration.py")
+    find_package(ament_cmake_pytest REQUIRED)
+    ament_add_pytest_test(test_navigation_parameter_integration
+      "${local_test_dir}/test_navigation_parameter_integration.py"
+      ENV PYTHONDONTWRITEBYTECODE=1
+          ROS_DOMAIN_ID=187
+          ROS_LOCALHOST_ONLY=1
+          ROS_LOG_DIR=/tmp/dddmr_verify_ros_logs
+      TIMEOUT 180
+    )
+    set_tests_properties(test_navigation_parameter_integration PROPERTIES RUN_SERIAL TRUE)
+  endif()
 
   ament_add_gtest(test_parameter_utils
     test/test_parameter_utils.cpp
   )
   ament_target_dependencies(test_parameter_utils
     rclcpp
-  )
-
-  ament_add_gtest(test_pause_aware_watchdog
-    test/test_pause_aware_watchdog.cpp
   )
 
   ament_add_gtest(test_navigation_fault_policy
@@ -225,35 +231,34 @@ if(BUILD_TESTING)
     rclcpp
   )
 
-  ament_add_gtest(test_p2p_move_base_config
-    test/test_p2p_move_base_config.cpp
-  )
-  target_compile_definitions(test_p2p_move_base_config PRIVATE
-    P2P_MOVE_BASE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-  )
-  ament_target_dependencies(test_p2p_move_base_config
-    local_planner
-  )
+  foreach(test_name IN ITEMS test_pause_aware_watchdog test_rpc_call_guard
+      test_publish_feedback_if_active)
+    if(EXISTS "${local_test_dir}/${test_name}.cpp")
+      ament_add_gtest(${test_name} "${local_test_dir}/${test_name}.cpp")
+    endif()
+  endforeach()
 
-  ament_add_gtest(test_rpc_call_guard
-    test/test_rpc_call_guard.cpp
-  )
+  if(EXISTS "${local_test_dir}/test_p2p_move_base_config.cpp")
+    ament_add_gtest(test_p2p_move_base_config
+      "${local_test_dir}/test_p2p_move_base_config.cpp"
+    )
+    target_compile_definitions(test_p2p_move_base_config PRIVATE
+      P2P_MOVE_BASE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    ament_target_dependencies(test_p2p_move_base_config local_planner)
+  endif()
 
-  ament_add_gtest(test_publish_feedback_if_active
-    test/test_publish_feedback_if_active.cpp
-  )
-
-  ament_add_gtest(test_execution_worker
-    test/test_execution_worker.cpp
-    src/execution_worker.cpp
-  )
-  set_target_properties(test_execution_worker PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED ON
-  )
-  target_link_libraries(test_execution_worker
-    Threads::Threads
-  )
+  if(EXISTS "${local_test_dir}/test_execution_worker.cpp")
+    ament_add_gtest(test_execution_worker
+      "${local_test_dir}/test_execution_worker.cpp"
+      src/execution_worker.cpp
+    )
+    set_target_properties(test_execution_worker PROPERTIES
+      CXX_STANDARD 17
+      CXX_STANDARD_REQUIRED ON
+    )
+    target_link_libraries(test_execution_worker Threads::Threads)
+  endif()
 endif()
 
 ament_package()
