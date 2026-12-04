@@ -3,6 +3,7 @@ import math
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from .mission import ROBOTS
@@ -13,6 +14,12 @@ STATE_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 def stamp_sec(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
+
+
+def changes_time_mode(node, parameters):
+    return any(parameter.name == "use_sim_time" and parameter.type_ == Parameter.Type.BOOL
+               and parameter.value != node.get_parameter("use_sim_time").value
+               for parameter in parameters)
 
 
 def fresh(node, stamp, timeout, future=0.15):

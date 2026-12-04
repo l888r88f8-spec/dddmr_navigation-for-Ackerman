@@ -40,5 +40,13 @@ allowlist:
   - name: rr/ackermann/process_agent/controlReply
   - name: rq/ackermann/process_agent/get_logsRequest
   - name: rr/ackermann/process_agent/get_logsReply
+  - name: rq/ackermann/process_agent/get_parametersRequest
+  - name: rr/ackermann/process_agent/get_parametersReply
+  - name: rq/ackermann/process_agent/set_parameters_atomicallyRequest
+  - name: rr/ackermann/process_agent/set_parameters_atomicallyReply
+  - name: rq/ackermann/motion_guard/get_parametersRequest
+  - name: rr/ackermann/motion_guard/get_parametersReply
+  - name: rq/ackermann/motion_guard/set_parameters_atomicallyRequest
+  - name: rr/ackermann/motion_guard/set_parameters_atomicallyReply
   - name: rq/ackermann/coop/manual_navigationRequest
   - name: rr/ackermann/coop/manual_navigationReply

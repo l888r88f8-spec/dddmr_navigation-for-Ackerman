@@ -13,6 +13,7 @@ from dddmr_coop_msgs.srv import MissionControl, SetMission
 from dddmr_sys_core.action import PToPMoveBase
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.action import ActionClient
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
@@ -20,7 +21,7 @@ from rclpy.time import Time
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .mission import ACTIVE, CANCELED, COMPLETED, FAILED, PENDING, REASSIGNED, ROBOTS, Mission, Task
-from .ros_util import SENSOR_QOS, STATE_QOS, fresh, pose_valid, spin, stamp_sec, yaw_of
+from .ros_util import SENSOR_QOS, STATE_QOS, changes_time_mode, fresh, pose_valid, spin, stamp_sec, yaw_of
 
 
 @dataclass
@@ -79,6 +80,18 @@ class Coordinator(Node):
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(0.1, self.tick, clock=self.steady)
         self.last_state, self.last_publish, self.last_warning = None, -math.inf, -math.inf
+        self.add_on_set_parameters_callback(self.check_time_mode)
+
+    def check_time_mode(self, parameters):
+        if changes_time_mode(self, parameters):
+            if self.mission.running or self.flights:
+                return SetParametersResult(successful=False, reason="请先停止协同任务和活动导航目标")
+            for vehicle in self.vehicles.values():
+                vehicle.odom = vehicle.health = vehicle.motion = vehicle.pose = None
+                vehicle.motion_at = -math.inf
+                vehicle.seen = False
+            self.last_state = None
+        return SetParametersResult(successful=True)
 
     def health(self, name, msg):
         if msg.robot_id == name:

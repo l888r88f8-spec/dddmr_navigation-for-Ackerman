@@ -7,10 +7,11 @@ from action_msgs.srv import CancelGoal
 from dddmr_coop_msgs.msg import CoopRoleCommand, MotionState
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.clock import Clock, ClockType
 from std_srvs.srv import SetBool
 
-from .ros_util import RobotNode, SENSOR_QOS, STATE_QOS, fresh, spin, stamp_sec
+from .ros_util import RobotNode, SENSOR_QOS, STATE_QOS, changes_time_mode, fresh, spin, stamp_sec
 
 
 class MotionGuard(RobotNode):
@@ -52,6 +53,21 @@ class MotionGuard(RobotNode):
         self.create_service(SetBool, "coop/manual_navigation", self.set_manual_nav)
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(0.05, self.tick, clock=self.steady)
+        self.add_on_set_parameters_callback(self.check_time_mode)
+
+    def check_time_mode(self, parameters):
+        if changes_time_mode(self, parameters):
+            now = monotonic()
+            manual, received = self.motion["manual"]
+            manual_active = (manual is not None and now - received <= self.command_timeout
+                             and bool(manual.linear.x or manual.angular.z))
+            if (self.goal_active or self.manual_nav
+                    or self.can_move(now) and (self.role == CoopRoleCommand.NORMAL_TASK or manual_active)):
+                return SetParametersResult(successful=False, reason="请先停止此车的运动指令")
+            self.last_role = self.last_stamp = self.odom_at = -math.inf
+            self.quiet_since = None
+            self.reset_commands()
+        return SetParametersResult(successful=True)
 
     def reset_commands(self):
         for source in self.motion:
@@ -156,7 +172,8 @@ class MotionGuard(RobotNode):
         now = monotonic()
         if self.goal_active and self.count_publishers("p2p_move_base/_action/status") == 0:
             self.action(GoalStatusArray())
-        if self.authority and not self.locked and now - self.last_role > self.lease_timeout:
+        if (self.last_stamp > -math.inf and not self.locked
+                and now - self.last_role > self.lease_timeout):
             self.locked, self.manual_nav = True, False
             self.reset_commands()
         if self.manual_nav and not self.manual_goal_seen and now > self.manual_goal_deadline:

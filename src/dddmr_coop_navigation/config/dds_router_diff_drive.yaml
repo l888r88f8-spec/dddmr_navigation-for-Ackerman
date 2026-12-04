@@ -40,5 +40,13 @@ allowlist:
   - name: rr/diff_drive/process_agent/controlReply
   - name: rq/diff_drive/process_agent/get_logsRequest
   - name: rr/diff_drive/process_agent/get_logsReply
+  - name: rq/diff_drive/process_agent/get_parametersRequest
+  - name: rr/diff_drive/process_agent/get_parametersReply
+  - name: rq/diff_drive/process_agent/set_parameters_atomicallyRequest
+  - name: rr/diff_drive/process_agent/set_parameters_atomicallyReply
+  - name: rq/diff_drive/motion_guard/get_parametersRequest
+  - name: rr/diff_drive/motion_guard/get_parametersReply
+  - name: rq/diff_drive/motion_guard/set_parameters_atomicallyRequest
+  - name: rr/diff_drive/motion_guard/set_parameters_atomicallyReply
   - name: rq/diff_drive/coop/manual_navigationRequest
   - name: rr/diff_drive/coop/manual_navigationReply

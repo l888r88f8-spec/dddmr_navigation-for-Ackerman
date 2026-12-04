@@ -12,9 +12,10 @@ import time
 
 from dddmr_coop_msgs.msg import ProcessStatus, ProcessTargetState
 from dddmr_coop_msgs.srv import GetProcessLogs, ProcessControl
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.clock import Clock, ClockType
 
-from .ros_util import RobotNode, STATE_QOS, spin
+from .ros_util import RobotNode, STATE_QOS, changes_time_mode, spin
 
 TARGETS = ("localization", "navigation", "chassis", "imu", "lidar")
 IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
@@ -55,6 +56,13 @@ class ProcessAgent(RobotNode):
         self.create_service(GetProcessLogs, "~/get_logs", self.logs)
         self.clock = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(1.0, self.publish_status, clock=self.clock)
+        self.add_on_set_parameters_callback(self.check_time_mode)
+
+    def check_time_mode(self, parameters):
+        if changes_time_mode(self, parameters) and any(
+                self.state(target).running for target in self.targets.values()):
+            return SetParametersResult(successful=False, reason="请先停止此车的所有受管进程")
+        return SetParametersResult(successful=True)
 
     def select_map(self, requested, need_ground):
         selection = Path(requested or self.default_map).expanduser()
@@ -152,6 +160,8 @@ class ProcessAgent(RobotNode):
             return response
         try:
             if request.action in ("start", "restart"):
+                if request.use_sim != self.get_parameter("use_sim_time").value:
+                    raise ValueError("启动请求的时间模式与车端设置不同，请在 Web 重新应用时间模式")
                 if request.action == "start" and self.state(target).running:
                     response.ok, response.message = True, "already running"
                     response.state = self.state(target)
