@@ -141,6 +141,7 @@ add_library(local_planner_mppi_controller SHARED
   src/mppi_controller.cpp
   src/mppi_batch_core.cpp
   src/mppi_directed_retreat.cpp
+  src/mppi_ackermann_reorientation.cpp
   src/mppi_obstacle_geometry.cpp
   src/mppi_tilted_plane.cpp
   src/mppi_planar_obstacles.cpp

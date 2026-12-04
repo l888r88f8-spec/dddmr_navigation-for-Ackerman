@@ -43,6 +43,7 @@
 #include <local_planner/mppi_controller.h>
 #include <local_planner/mppi_cuda_critics.h>
 #include <local_planner/mppi_cuda_obstacles.h>
+#include <local_planner/mppi_ackermann_reorientation.h>
 #include <local_planner/mppi_directed_retreat.h>
 #include <local_planner/mppi_environment_backend.h>
 #include <local_planner/mppi_measured_travel.h>
@@ -389,6 +390,7 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       // lower. Applied to candidate rejection and the reverse ceiling.
       double mppiCurvatureSpeedCap() const;
       double mppiSpeedCap(double allowed_max_linear_speed) const;
+      bool computeReorientationHeadingError(double * signed_heading_error) const;
       void updateMppiMeasuredTravelFromOdom(
         const nav_msgs::msg::Odometry & msg);
 
@@ -404,6 +406,7 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       std::string controller_backend_;
       local_planner::MppiController mppi_controller_;
       local_planner::MppiDirectedRetreat mppi_directed_retreat_;
+      local_planner::MppiAckermannReorientation mppi_ackermann_reorientation_;
       std::size_t mppi_retreat_route_version_{std::numeric_limits<std::size_t>::max()};
       std::size_t mppi_retreat_goal_seq_{std::numeric_limits<std::size_t>::max()};
       // Stable map-anchored frame for the directed retreat in tilted-plane

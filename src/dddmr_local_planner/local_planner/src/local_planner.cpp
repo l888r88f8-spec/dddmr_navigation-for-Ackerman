@@ -803,6 +803,45 @@ void Local_Planner::initial(
   mppi_controller_.setConfig(mppi_config);
   mppi_last_command_ = MppiControl{std::max(0.0, mppi_config.vx_min), 0.0};
 
+  MppiAckermannReorientationConfig reorient_config;
+  reorient_config.enabled =
+    get_bool_param("mppi.reorientation.enabled", reorient_config.enabled);
+  reorient_config.prefer_three_point =
+    get_bool_param("mppi.reorientation.prefer_three_point", reorient_config.prefer_three_point);
+  reorient_config.enter_heading_error_rad =
+    get_double_param("mppi.reorientation.enter_heading_error_rad", reorient_config.enter_heading_error_rad);
+  reorient_config.exit_heading_error_rad =
+    get_double_param("mppi.reorientation.exit_heading_error_rad", reorient_config.exit_heading_error_rad);
+  reorient_config.reverse_handoff_heading_rad =
+    get_double_param("mppi.reorientation.reverse_handoff_heading_rad", reorient_config.reverse_handoff_heading_rad);
+  reorient_config.reverse_speed =
+    get_double_param("mppi.reorientation.reverse_speed", reorient_config.reverse_speed);
+  reorient_config.forward_speed =
+    get_double_param("mppi.reorientation.forward_speed", reorient_config.forward_speed);
+  reorient_config.uturn_forward_speed =
+    get_double_param("mppi.reorientation.uturn_forward_speed", reorient_config.uturn_forward_speed);
+  reorient_config.steer_fraction =
+    get_double_param("mppi.reorientation.steer_fraction", reorient_config.steer_fraction);
+  reorient_config.safety_margin =
+    get_double_param("mppi.reorientation.safety_margin", reorient_config.safety_margin);
+  reorient_config.min_leg_free_arc =
+    get_double_param("mppi.reorientation.min_leg_free_arc", reorient_config.min_leg_free_arc);
+  reorient_config.max_reverse_leg_arc =
+    get_double_param("mppi.reorientation.max_reverse_leg_arc", reorient_config.max_reverse_leg_arc);
+  reorient_config.max_reverse_leg_yaw_rad =
+    get_double_param("mppi.reorientation.max_reverse_leg_yaw_rad", reorient_config.max_reverse_leg_yaw_rad);
+  reorient_config.max_forward_leg_arc =
+    get_double_param("mppi.reorientation.max_forward_leg_arc", reorient_config.max_forward_leg_arc);
+  reorient_config.max_uturn_arc =
+    get_double_param("mppi.reorientation.max_uturn_arc", reorient_config.max_uturn_arc);
+  reorient_config.max_leg_switches =
+    get_int_param("mppi.reorientation.max_leg_switches", reorient_config.max_leg_switches);
+  reorient_config.max_duration_sec =
+    get_double_param("mppi.reorientation.max_duration_sec", reorient_config.max_duration_sec);
+  reorient_config.cooldown_sec =
+    get_double_param("mppi.reorientation.cooldown_sec", reorient_config.cooldown_sec);
+  mppi_ackermann_reorientation_.setConfig(reorient_config);
+
   this->get_parameter("mppi.critics", mppi_critic_config.critics);
   mppi_critic_config.constraint.cost_weight =
     get_double_param("mppi.ConstraintCritic.cost_weight", mppi_critic_config.constraint.cost_weight);
@@ -3165,7 +3204,8 @@ double Local_Planner::mppiCurvatureSpeedCap() const
         std::fabs(angles::shortest_angular_distance(robot_yaw, target_yaw));
       if(heading_err > 0.45){
         const double ratio = std::min(1.0, (heading_err - 0.45) / (1.20 - 0.45));
-        heading_cap = vx_max - ratio * (vx_max - min_speed);
+        const double heading_min_speed = std::min(vx_max, std::max(min_speed, 0.65));
+        heading_cap = vx_max - ratio * (vx_max - heading_min_speed);
       }
     }
   }
@@ -3230,6 +3270,49 @@ double Local_Planner::mppiSpeedCap(const double allowed_max_linear_speed) const
   return mppiGoalApproachSpeedCap(
     getDistanceToGoal(), cruise_cap, mppi_goal_slowdown_distance_,
     std::max(0.05, config.vx_min));
+}
+
+bool Local_Planner::computeReorientationHeadingError(
+  double * signed_heading_error) const
+{
+  if(signed_heading_error == nullptr || global_plan_.size() < 2){
+    return false;
+  }
+
+  const double robot_x = trans_gbl2b_.transform.translation.x;
+  const double robot_y = trans_gbl2b_.transform.translation.y;
+  const double robot_yaw = getRobotYaw();
+
+  const std::size_t anchor_idx = std::min(
+    local_route_progress_index_, global_plan_.size() - 1);
+  std::size_t target_idx = anchor_idx;
+  double arc = 0.0;
+  constexpr double kLookaheadArcM = 1.8;
+  for(std::size_t i = anchor_idx + 1; i < global_plan_.size(); ++i){
+    const auto & prev = global_plan_[i - 1].pose.position;
+    const auto & cur = global_plan_[i].pose.position;
+    arc += std::hypot(cur.x - prev.x, cur.y - prev.y);
+    target_idx = i;
+    if(arc >= kLookaheadArcM){
+      break;
+    }
+  }
+
+  const auto & target_pt = global_plan_[target_idx].pose.position;
+  double dx = target_pt.x - robot_x;
+  double dy = target_pt.y - robot_y;
+  if(std::hypot(dx, dy) < 0.55){
+    const auto & anchor_pt = global_plan_[anchor_idx].pose.position;
+    dx = target_pt.x - anchor_pt.x;
+    dy = target_pt.y - anchor_pt.y;
+    if(std::hypot(dx, dy) < 1e-4){
+      return false;
+    }
+  }
+
+  const double desired_yaw = std::atan2(dy, dx);
+  *signed_heading_error = angles::shortest_angular_distance(robot_yaw, desired_yaw);
+  return std::isfinite(*signed_heading_error);
 }
 
 void Local_Planner::maybeLogMppiBlockedDiagnostics(
@@ -4097,12 +4180,16 @@ void Local_Planner::setRoute(
     return;
   }
 
+  const bool goal_changed = goal_seq_ != goal_seq;
   global_plan_.clear();
   global_plan_ = orig_global_plan;
   route_version_ = route_version;
   goal_seq_ = goal_seq;
   route_source_label_ = source_label;
   resetLocalRouteTrackingState();
+  if(goal_changed){
+    mppi_ackermann_reorientation_.reset();
+  }
   const MppiControl route_measured_speed{
     robot_state_.twist.twist.linear.x,
     robot_state_.twist.twist.angular.z};
@@ -4785,6 +4872,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
         if(mppi_directed_retreat_.active()){
           invalidateMppiDirectedRetreat();
         }
+        mppi_ackermann_reorientation_.reset();
         mppi_controller_.resetControlSequence(measured_speed);
         mppi_last_command_ = measured_speed;
         if(cmd_vel != nullptr){
@@ -4856,6 +4944,111 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
   MppiObstacleSnapshot obstacle_snapshot;
   if(planar == nullptr){
     obstacle_snapshot = makeMppiObstacleSnapshot(context.aggregate_observation, false);
+  }
+
+  // Deterministic Ackermann rear-path reorientation (3-point turn priority,
+  // forward U-turn fallback). Runs when the local route is behind the vehicle
+  // so short-horizon MPPI symmetry cancellation and vx~0 dead-zones cannot
+  // trap the vehicle in slow creeping.
+  if(mppi_config.motion_model == MppiMotionModel::Ackermann &&
+     !mppi_directed_retreat_.active())
+  {
+    double reorient_heading_err = 0.0;
+    if(computeReorientationHeadingError(&reorient_heading_err)){
+      MppiAckermannReorientationInput reorient_input;
+      reorient_input.now_sec = clock_->now().seconds();
+      reorient_input.route_version = route_version_;
+      reorient_input.goal_seq = goal_seq_;
+      reorient_input.robot_x = trans_gbl2b_.transform.translation.x;
+      reorient_input.robot_y = trans_gbl2b_.transform.translation.y;
+      reorient_input.robot_yaw = getRobotYaw();
+      reorient_input.measured_speed = measured_speed;
+      reorient_input.target_heading_error = reorient_heading_err;
+      reorient_input.distance_to_goal = getDistanceToGoal();
+      reorient_input.goal_tolerance = xy_goal_tolerance_;
+      reorient_input.runtime_speed_limit =
+        context.current_allowed_max_linear_speed > 0.0 ?
+        std::min(context.current_allowed_max_linear_speed, mppi_config.vx_max * coop_speed_scale_) :
+        mppi_config.vx_max * coop_speed_scale_;
+      reorient_input.mppi_config = mppi_config;
+      const double check_inflation = std::max(
+        0.5, mppi_critic_manager_.config().obstacles.inflation_radius);
+      std::vector<int> reorient_legacy_obstacle_ids;
+      reorient_input.pose_clearance_checker =
+        [&](const double local_x, const double local_y, const double local_yaw) -> double {
+          if(planar != nullptr){
+            const auto query = queryMppiPlanarObstacleGrid(
+              planar->grid, planar->body, local_x, local_y, local_yaw, check_inflation);
+            if(!query.evaluated || query.in_collision){
+              return -1.0;
+            }
+            return query.clearance;
+          }
+          const double cy = std::cos(reorient_input.robot_yaw);
+          const double sy = std::sin(reorient_input.robot_yaw);
+          geometry_msgs::msg::PoseStamped pose;
+          pose.pose.position.x = reorient_input.robot_x + cy * local_x - sy * local_y;
+          pose.pose.position.y = reorient_input.robot_y + sy * local_x + cy * local_y;
+          pose.pose.position.z = trans_gbl2b_.transform.translation.z;
+          tf2::Quaternion q;
+          q.setRPY(0.0, 0.0, reorient_input.robot_yaw + local_yaw);
+          pose.pose.orientation = tf2::toMsg(q);
+          const auto col = evaluateMppiObstacleCollisionForCuboid(
+            transformRobotCuboid(pose), obstacle_snapshot, &reorient_legacy_obstacle_ids);
+          if(!col.evaluated || col.in_collision){
+            return -1.0;
+          }
+          return std::numeric_limits<double>::infinity();
+        };
+
+      const auto reorient_result = mppi_ackermann_reorientation_.update(reorient_input);
+      if(reorient_result.just_exited){
+        RCLCPP_INFO(
+          this->get_logger().get_child(name_),
+          "MPPI Ackermann reorientation exited: reason=%s, heading_err=%.1f deg, measured_vx=%.2f",
+          reorient_result.reason.c_str(),
+          reorient_heading_err * 180.0 / M_PI,
+          measured_speed.vx);
+        mppi_controller_.resetControlSequence(
+          MppiControl{
+            std::max(mppi_config.vx_min, measured_speed.vx),
+            measured_speed.wz});
+      }
+      if(reorient_result.active && reorient_result.has_valid_control){
+        RCLCPP_INFO_THROTTLE(
+          this->get_logger().get_child(name_), *clock_, 1000,
+          "MPPI Ackermann reorientation active: mode=%s, phase=%s, turn_sign=%+d, heading_err=%.1f deg, cmd_vx=%.2f, cmd_wz=%.2f, reason=%s",
+          reorient_result.three_point_mode ? "3point" : "uturn",
+          reorient_result.phase_name.c_str(),
+          reorient_result.turn_sign,
+          reorient_heading_err * 180.0 / M_PI,
+          reorient_result.command.vx,
+          reorient_result.command.wz,
+          reorient_result.reason.c_str());
+        mppi_last_command_ = reorient_result.command;
+        if(cmd_vel != nullptr){
+          cmd_vel->linear.x = reorient_result.command.vx;
+          cmd_vel->linear.y = 0.0;
+          cmd_vel->linear.z = 0.0;
+          cmd_vel->angular.x = 0.0;
+          cmd_vel->angular.y = 0.0;
+          cmd_vel->angular.z = reorient_result.command.wz;
+        }
+        if(!reorient_result.predicted_sequence.empty()){
+          auto best_traj = buildPredictedTrajectoryFromMppiControls(
+            reorient_result.predicted_sequence, planar);
+          publishDebugPath(
+            buildPathFromTrajectory(best_traj),
+            pub_best_trajectory_path_,
+            "mppi_ackermann_reorientation",
+            route_version_,
+            goal_seq_,
+            route_source_label_,
+            true);
+        }
+        return dddmr_sys_core::TRAJECTORY_FOUND;
+      }
+    }
   }
   // Tilted-plane mode has no snapshot; report the height-filtered count that
   // actually entered the grid, plus the grid's own point_count.

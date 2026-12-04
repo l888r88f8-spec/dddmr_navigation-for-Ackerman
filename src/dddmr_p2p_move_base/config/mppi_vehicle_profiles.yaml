@@ -28,11 +28,30 @@ ackermann:
     common:
       motion_model: "ackermann"
       departure_lateral_offset: 0.42
-      vx_min: -0.35
+      vx_min: 0.05
       wz_max: 1.0
       curvature_lookahead_distance: 3.5
       curvature_min_radius: 2.6
-      curvature_min_speed: 0.45
+      curvature_min_speed: 0.55
+      reorientation:
+        enabled: true
+        prefer_three_point: true
+        enter_heading_error_rad: 1.65
+        exit_heading_error_rad: 0.60
+        reverse_handoff_heading_rad: 1.35
+        reverse_speed: 0.50
+        forward_speed: 0.70
+        uturn_forward_speed: 0.80
+        steer_fraction: 0.95
+        safety_margin: 0.15
+        min_leg_free_arc: 0.45
+        max_reverse_leg_arc: 2.30
+        max_reverse_leg_yaw_rad: 1.45
+        max_forward_leg_arc: 3.60
+        max_uturn_arc: 5.60
+        max_leg_switches: 6
+        max_duration_sec: 20.0
+        cooldown_sec: 1.5
       structured_min_vx: 0.20
       temperature: 0.1
       gamma: 0.015
