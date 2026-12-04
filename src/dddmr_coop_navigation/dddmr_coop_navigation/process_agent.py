@@ -36,7 +36,7 @@ class ProcessAgent(RobotNode):
     def __init__(self):
         super().__init__("process_agent")
         self.host = socket.gethostname()
-        self.map_root = Path(self.declare_parameter("map_root", "/home/robot/map").value).resolve()
+        self.map_root = Path(self.declare_parameter("map_root", "~/map").value).expanduser().resolve()
         self.default_map = self.declare_parameter("default_map", "hesai_sim2").value
         self.targets = {name: Target(name) for name in TARGETS}
         self.driver = {}
@@ -57,7 +57,8 @@ class ProcessAgent(RobotNode):
         self.create_timer(1.0, self.publish_status, clock=self.clock)
 
     def select_map(self, requested, need_ground):
-        path = (self.map_root / (requested or self.default_map)).resolve(strict=True)
+        selection = Path(requested or self.default_map).expanduser()
+        path = (self.map_root / selection).resolve(strict=True)
         if not path.is_dir() or not path.is_relative_to(self.map_root):
             raise ValueError("map must be a directory under the configured map root")
         for name in ("GlobalMap.pcd", "GroundMap.pcd") if need_ground else ("GlobalMap.pcd",):
