@@ -3,6 +3,7 @@ uint8 RUNNING=1
 uint8 PAUSED=2
 uint8 COMPLETED=3
 uint8 CANCELED=4
+uint8 FAILED=5
 builtin_interfaces/Time stamp
 uint8 mission_status
 RobotSummary[] vehicles

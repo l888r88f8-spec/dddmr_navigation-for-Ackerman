@@ -76,6 +76,8 @@ class Coordinator(Node):
                                      lambda msg, v=vehicle: self.motion(v, msg), SENSOR_QOS)
         self.publisher = self.create_publisher(MissionState, "/coop/mission_state", STATE_QOS)
         self.create_service(SetMission, "/coop/mission/set_tasks", self.set_tasks)
+        self.create_service(SetMission, "/coop/mission/append_tasks",
+                            lambda request, response: self.set_tasks(request, response, append=True))
         self.create_service(MissionControl, "/coop/mission/control", self.control)
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(0.1, self.tick, clock=self.steady)
@@ -110,12 +112,15 @@ class Coordinator(Node):
         self.status = status
         self.mission.running = status == MissionState.RUNNING
 
-    def set_tasks(self, request, response):
+    def set_tasks(self, request, response, *, append=False):
         if self.mission.running or self.flights:
             return self.reply(response, False, "pause or cancel and wait for current goals to stop")
-        if not 1 <= len(request.tasks) <= 500:
+        keep_existing = append and self.status in (MissionState.IDLE, MissionState.PAUSED)
+        previous = self.mission.tasks if keep_existing else []
+        if not request.tasks or len(previous) + len(request.tasks) > 500:
             return self.reply(response, False, "provide between 1 and 500 tasks")
-        tasks, ids = [], set()
+        tasks = []
+        ids = {task.id for task in previous}
         for item in request.tasks:
             pose = item.target_pose.pose
             preferred = item.preferred_robot or "auto"
@@ -125,9 +130,14 @@ class Coordinator(Node):
             ids.add(item.task_id)
             p = pose.position
             tasks.append(Task(item.task_id, p.x, p.y, yaw_of(pose.orientation), preferred, p.z))
-        self.mission.tasks = tasks
-        self.set_status(MissionState.RUNNING if request.auto_start else MissionState.IDLE)
+        self.mission.tasks = previous + tasks
+        if request.auto_start:
+            self.set_status(MissionState.RUNNING)
+        elif not keep_existing:
+            self.set_status(MissionState.IDLE)
         self.publish_state(True)
+        if append:
+            return self.reply(response, True, f"协同任务共有 {len(self.mission.tasks)} 个航点")
         return self.reply(response, True, "mission accepted")
 
     def control(self, request, response):
@@ -391,8 +401,10 @@ class Coordinator(Node):
                         self.dispatch(name, task)
                     except Exception as error:
                         self.get_logger().error(f"{name} could not send goal: {error}")
-            if not self.flights and all(t.status in (COMPLETED, FAILED, CANCELED) for t in self.mission.tasks):
-                self.set_status(MissionState.COMPLETED)
+            if (not self.flights and self.mission.tasks
+                    and all(t.status in (COMPLETED, FAILED, CANCELED) for t in self.mission.tasks)):
+                self.set_status(MissionState.COMPLETED if all(t.status == COMPLETED for t in self.mission.tasks)
+                                else MissionState.FAILED)
         self.publish_roles()
         self.publish_state()
 
