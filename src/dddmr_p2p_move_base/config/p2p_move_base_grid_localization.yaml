@@ -15,16 +15,16 @@
     marking_height: 0.6                                                          # 共享标记障碍高度上限（m）
     expected_sensor_time: 0.8                                                    # 共享传感器时间容忍（s）
 
-    # 车体包络（碰撞检测）
+    # 车体包络（碰撞检测；默认 DT01 Pro 差速车，ackermann 由 mppi_vehicle_profiles.yaml 覆盖）
     cuboid: 
-      flb: [0.50, 0.32, -0.32]                                                   # front-left-bottom
-      frb: [0.50, -0.32, -0.32]                                                  # front-right-bottom
-      flt: [0.50, 0.32, 0.55]                                                    # front-left-top
-      frt: [0.50, -0.32, 0.55]                                                   # front-right-top
-      blb: [-0.38, 0.32, -0.32]                                                  # back-left-bottom
-      brb: [-0.38, -0.32, -0.32]                                                 # back-right-bottom
-      blt: [-0.38, 0.32, 0.55]                                                   # back-left-top
-      brt: [-0.38, -0.32, 0.55]                                                  # back-right-top
+      flb: [0.39, 0.25, -0.24]                                                   # front-left-bottom
+      frb: [0.39, -0.25, -0.24]                                                  # front-right-bottom
+      flt: [0.39, 0.25, 0.55]                                                    # front-left-top
+      frt: [0.39, -0.25, 0.55]                                                   # front-right-top
+      blb: [-0.39, 0.25, -0.24]                                                  # back-left-bottom
+      brb: [-0.39, -0.25, -0.24]                                                 # back-right-bottom
+      blt: [-0.39, 0.25, 0.55]                                                   # back-left-top
+      brt: [-0.39, -0.25, 0.55]                                                  # back-right-top
 
 p2p_move_base:
   ros__parameters:
@@ -150,7 +150,7 @@ grid_global_planner:
     wheel_support:
       evaluation_model: offline_kinematic_static_map                             # 保留原离线评估模型；graph_a_star 不进行四轮支撑搜索。
       offline_check_ground_support: false                                        # 保持关闭整车地面支撑要求。
-      offline_planar_collision_radius_m: 0.522                                   # 离线圆形包络回退半径（m），保留原值。
+      offline_planar_collision_radius_m: 0.465                                   # 离线圆形包络回退半径（m）；默认 diff_drive，ackermann 由 profile 覆盖。
       offline_body_sample_spacing_m: 0.1                                         # 离线车体采样间距（m），保留原值。
       obstacle_penalty_distance_m: 0.8                                           # 车体包络距障碍物软惩罚影响距离（m）
       obstacle_penalty_weight: 3.0                                               # 车体距障碍物软惩罚权重（无量纲）
@@ -172,7 +172,7 @@ perception_3d_global:
   ros__parameters:
     enable_detail_log: false                                                     # 是否开启感知层详细日志
     max_obstacle_distance: 9999.0                                                # 障碍最大采样距离（m）
-    inscribed_radius: 0.52                                                       # 小车最小外接圆半径
+    inscribed_radius: 0.46                                                       # 小车最小外接圆半径（默认 diff_drive，ackermann 由 profile 覆盖）
     inflation_descending_rate: 2.0                                               # 膨胀衰减率
     inflation_radius: 0.9                                                        # 全局障碍膨胀半径（m）
     sensors_collected_frequency: 10.0                                            # 传感器融合频率（Hz）
@@ -228,8 +228,8 @@ local_planner:
     causal_prune_search_window: 40                                               # 仅在当前进度附近搜索，防止跳段
     causal_prune_max_index_jump: 15                                              # 单周期最大索引跳步
     causal_prune_max_arc_jump: 2.0                                               # 单周期最大弧长跳步（m）
-    causal_prune_max_lateral_distance: 20.0                                      # 机器人到候选段最大横向距离（m）
-    causal_prune_max_heading_error: 1.75                                         # 候选切线与车头最大夹角（rad）
+    causal_prune_max_lateral_distance: 3.0                                      # 机器人到候选段最大横向距离（m）
+    causal_prune_max_heading_error: 3.14                                         # 候选切线与车头最大夹角（rad；允许 graph_a_star 背向起点起步）
     max_prune_failure_cycles: 6                                                  # 连续 prune 失败阈值（20Hz下保持0.3s）
     allow_offroute_anchor_recovery: true                                         # 偏离后允许在前向窗口恢复锚点
     cached_pruned_path_timeout_sec: 0.8                                          # 复用缓存局部路径的最长时长（s）
@@ -251,7 +251,7 @@ local_planner:
       motion_model: "diff_drive"                                                 # 底盘运动学模型: ackermann | diff_drive
       structured_candidate_count: 8                                              # 成对连续圆弧/S弯候选，保证小批量中存在完整绕障控制形状
       structured_min_vx: 0.40                                                    # 结构化绕障模板最低目标速度，静止启动时仍可产生可分类的横向位移
-      departure_lateral_offset: 0.42                                             # 绕障侧向脱离阈值（m）= 半车宽 0.32 + 碰撞裕度 0.10；越过后允许回舵
+      departure_lateral_offset: 0.35                                             # 绕障侧向脱离阈值（m）= 半车宽 0.25 + 碰撞裕度 0.10（ackermann 由 profile 覆盖）
       iteration_count: 1                                                         # 与 Nav2 默认一致，通常 1 次迭代即可
       temperature: 0.1                                                           # MPPI softmax 温度；降低后更跟随低代价绕障样本，减少左右平均抵消
       gamma: 0.015                                                               # 控制能量项权重

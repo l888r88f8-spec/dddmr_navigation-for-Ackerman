@@ -368,15 +368,21 @@ __device__ unsigned long long nearestPathIndex(
   const unsigned long long path_count,
   const double x,
   const double y,
-  const unsigned long long start_index)
+  const unsigned long long start_index,
+  const double max_arc_m = 0.0)
 {
   if(path_count == 0) {
     return 0;
   }
   unsigned long long nearest = start_index < path_count ? start_index : path_count - 1;
-  double best = __longlong_as_double(0x7ff0000000000000ULL);
-  double best_squared = best;
-  for(unsigned long long i = nearest; i < path_count; ++i) {
+  double best = distance2d(path[nearest].x, path[nearest].y, x, y);
+  double best_squared = best * best;
+  double arc = 0.0;
+  for(unsigned long long i = nearest + 1; i < path_count; ++i) {
+    arc += distance2d(path[i - 1].x, path[i - 1].y, path[i].x, path[i].y);
+    if(max_arc_m > 0.0 && arc > max_arc_m && (i - start_index) >= 2ull) {
+      break;
+    }
     const double dx = path[i].x - x;
     const double dy = path[i].y - y;
     const double squared = dx * dx + dy * dy;
@@ -401,14 +407,24 @@ __device__ unsigned int nearestPathIndexF(
   const unsigned int path_count,
   const float x,
   const float y,
-  const unsigned int start_index)
+  const unsigned int start_index,
+  const float max_arc_m = 0.0f)
 {
   if(path_count == 0u) {
     return 0u;
   }
   unsigned int nearest = start_index < path_count ? start_index : path_count - 1u;
-  float best_squared = __int_as_float(0x7f800000);
-  for(unsigned int i = nearest; i < path_count; ++i) {
+  const float dx0 = path[nearest].x - x;
+  const float dy0 = path[nearest].y - y;
+  float best_squared = dx0 * dx0 + dy0 * dy0;
+  float arc = 0.0f;
+  for(unsigned int i = nearest + 1u; i < path_count; ++i) {
+    const float sx = path[i].x - path[i - 1u].x;
+    const float sy = path[i].y - path[i - 1u].y;
+    arc += sqrtf(sx * sx + sy * sy);
+    if(max_arc_m > 0.0f && arc > max_arc_m && (i - start_index) >= 2u) {
+      break;
+    }
     const float dx = path[i].x - x;
     const float dy = path[i].y - y;
     const float squared = dx * dx + dy * dy;
@@ -818,10 +834,13 @@ __device__ void scorePathAlign(
   {
     const GpuPoint point = points[trajectory.point_offset + point_index];
     if(p.use_fp32_path_search != 0 && path_f != nullptr) {
+      const float window_f = point_index == 0ull ?
+        3.5f : fmaxf(1.5f, 0.75f * static_cast<float>(step));
       const unsigned int idx_f = nearestPathIndexF(
         path_f, p.path_count,
         static_cast<float>(point.x), static_cast<float>(point.y),
-        static_cast<unsigned int>(path_search_from));
+        static_cast<unsigned int>(path_search_from),
+        window_f);
       path_search_from = idx_f;
       const GpuPathPointF path_point = path_f[idx_f];
       const float dx = static_cast<float>(point.x) - path_point.x;
@@ -832,8 +851,10 @@ __device__ void scorePathAlign(
           point.yaw, static_cast<double>(path_point.yaw)));
       }
     } else {
+      const double window = point_index == 0ull ?
+        3.5 : deviceMax(1.5, 0.75 * static_cast<double>(step));
       path_search_from = nearestPathIndex(
-        path, p.path_count, point.x, point.y, path_search_from);
+        path, p.path_count, point.x, point.y, path_search_from, window);
       const GpuPathPoint path_point = path[path_search_from];
       raw += distance2d(point.x, point.y, path_point.x, path_point.y);
       if(p.path_align_use_path_orientations != 0) {
@@ -880,7 +901,7 @@ __device__ void scorePathFollow(
     target = path[target_index];
   } else {
     const unsigned long long robot_index = nearestPathIndex(
-      path, path_count, p.robot_x, p.robot_y, 0ull);
+      path, path_count, p.robot_x, p.robot_y, 0ull, 3.5);
     double free_route_ahead = 0.0;
     unsigned long long free_index = robot_index;
     while(path[free_index].obstacle_free != 0u &&
@@ -1057,7 +1078,7 @@ __global__ void prepareCriticBatchKernel(
       search_from_f = nearestPathIndexF(
         path_f, params.path_count,
         static_cast<float>(point.x), static_cast<float>(point.y),
-        search_from_f);
+        search_from_f, i == 0u ? 3.5f : 1.5f);
       if(search_from_f > candidate_furthest) {
         candidate_furthest = search_from_f;
       }
@@ -1067,7 +1088,8 @@ __global__ void prepareCriticBatchKernel(
     for(unsigned int i = 0; i < trajectory.point_count; ++i) {
       const GpuPoint point = points[trajectory.point_offset + i];
       search_from = nearestPathIndex(
-        path, params.path_count, point.x, point.y, search_from);
+        path, params.path_count, point.x, point.y, search_from,
+        i == 0u ? 3.5 : 1.5);
       if(search_from > candidate_furthest) {
         candidate_furthest = static_cast<unsigned int>(search_from);
       }

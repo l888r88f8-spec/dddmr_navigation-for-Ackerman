@@ -507,6 +507,9 @@ void Local_Planner::initial(
   // Linear approach slowdown shared with the RPP backend: full speed at this
   // distance from the goal, vx_min at the goal. 0 disables it.
   declare_parameter("mppi.goal_slowdown_distance", rclcpp::ParameterValue(2.5));
+  declare_parameter("mppi.curvature_lookahead_distance", rclcpp::ParameterValue(3.5));
+  declare_parameter("mppi.curvature_min_radius", rclcpp::ParameterValue(2.6));
+  declare_parameter("mppi.curvature_min_speed", rclcpp::ParameterValue(0.45));
   declare_parameter("mppi.lateral_probe_max_offset", rclcpp::ParameterValue(1.5));
   declare_parameter("mppi.lateral_probe_step", rclcpp::ParameterValue(0.15));
   // Extra probes along the route direction so an obstacle that only blocks the
@@ -644,6 +647,12 @@ void Local_Planner::initial(
     std::max(0.0, this->get_parameter("mppi.bypass_width_margin").as_double());
   mppi_goal_slowdown_distance_ =
     std::max(0.0, this->get_parameter("mppi.goal_slowdown_distance").as_double());
+  mppi_curvature_lookahead_distance_ =
+    std::max(0.0, this->get_parameter("mppi.curvature_lookahead_distance").as_double());
+  mppi_curvature_min_radius_ =
+    std::max(0.0, this->get_parameter("mppi.curvature_min_radius").as_double());
+  mppi_curvature_min_speed_ =
+    std::max(0.0, this->get_parameter("mppi.curvature_min_speed").as_double());
   mppi_lateral_profile_config_.max_lateral_offset =
     std::max(0.1, this->get_parameter("mppi.lateral_probe_max_offset").as_double());
   mppi_lateral_profile_config_.lateral_step =
@@ -3082,6 +3091,131 @@ MppiBypassSide Local_Planner::preferredMppiBypassSide(
     profile, mppi_preferred_side_min_offset_, required_width);
 }
 
+double Local_Planner::mppiCurvatureSpeedCap() const
+{
+  const auto & config = mppi_controller_.config();
+  if(config.motion_model != MppiMotionModel::Ackermann ||
+    mppi_curvature_lookahead_distance_ <= 0.0 ||
+    mppi_curvature_min_radius_ <= 0.0 ||
+    mppi_curvature_min_speed_ <= 0.0 ||
+    prune_plan_.poses.size() < 3)
+  {
+    return -1.0;
+  }
+
+  const double robot_x = trans_gbl2b_.transform.translation.x;
+  const double robot_y = trans_gbl2b_.transform.translation.y;
+  const double robot_yaw = tf2::getYaw(trans_gbl2b_.transform.rotation);
+
+  std::size_t start_idx = 0;
+  double best_dist_sq = std::numeric_limits<double>::infinity();
+  double search_arc = 0.0;
+  for(std::size_t i = 0; i < prune_plan_.poses.size(); ++i){
+    if(i > 0){
+      const auto & prev = prune_plan_.poses[i - 1].pose.position;
+      const auto & cur = prune_plan_.poses[i].pose.position;
+      search_arc += std::hypot(cur.x - prev.x, cur.y - prev.y);
+      if(search_arc > 3.5 && i >= 2){
+        break;
+      }
+    }
+    const auto & p = prune_plan_.poses[i].pose.position;
+    const double dx = p.x - robot_x;
+    const double dy = p.y - robot_y;
+    const double d_sq = dx * dx + dy * dy;
+    if(d_sq < best_dist_sq){
+      best_dist_sq = d_sq;
+      start_idx = i;
+    }
+  }
+
+  const double vx_max = config.vx_max;
+  const double min_speed = std::min(vx_max, mppi_curvature_min_speed_);
+  double heading_cap = vx_max;
+  double curvature_cap = vx_max;
+
+  std::size_t end_idx = start_idx;
+  double window_arc = 0.0;
+  std::size_t heading_target_idx = start_idx;
+  bool found_heading_target = false;
+  for(std::size_t i = start_idx + 1; i < prune_plan_.poses.size(); ++i){
+    const auto & prev = prune_plan_.poses[i - 1].pose.position;
+    const auto & cur = prune_plan_.poses[i].pose.position;
+    window_arc += std::hypot(cur.x - prev.x, cur.y - prev.y);
+    end_idx = i;
+    if(!found_heading_target && window_arc >= 0.8){
+      heading_target_idx = i;
+      found_heading_target = true;
+    }
+    if(window_arc >= mppi_curvature_lookahead_distance_){
+      break;
+    }
+  }
+  if(!found_heading_target){
+    heading_target_idx = end_idx;
+  }
+
+  if(heading_target_idx > start_idx){
+    const auto & tp = prune_plan_.poses[heading_target_idx].pose.position;
+    const double dx = tp.x - robot_x;
+    const double dy = tp.y - robot_y;
+    if(std::hypot(dx, dy) > 0.25){
+      const double target_yaw = std::atan2(dy, dx);
+      const double heading_err =
+        std::fabs(angles::shortest_angular_distance(robot_yaw, target_yaw));
+      if(heading_err > 0.45){
+        const double ratio = std::min(1.0, (heading_err - 0.45) / (1.20 - 0.45));
+        heading_cap = vx_max - ratio * (vx_max - min_speed);
+      }
+    }
+  }
+
+  // Subsample chord points >= 0.55 m apart inside the lookahead window to
+  // suppress grid discretization jitter while capturing sharp turns.
+  std::vector<geometry_msgs::msg::Point> chords;
+  chords.push_back(prune_plan_.poses[start_idx].pose.position);
+  for(std::size_t i = start_idx + 1; i <= end_idx; ++i){
+    const auto & cur = prune_plan_.poses[i].pose.position;
+    const auto & last = chords.back();
+    if(std::hypot(cur.x - last.x, cur.y - last.y) >= 0.55 || i == end_idx){
+      chords.push_back(cur);
+    }
+  }
+
+  double max_kappa = 0.0;
+  for(std::size_t i = 1; i + 1 < chords.size(); ++i){
+    const double v1x = chords[i].x - chords[i - 1].x;
+    const double v1y = chords[i].y - chords[i - 1].y;
+    const double v2x = chords[i + 1].x - chords[i].x;
+    const double v2y = chords[i + 1].y - chords[i].y;
+    const double l1 = std::hypot(v1x, v1y);
+    const double l2 = std::hypot(v2x, v2y);
+    if(l1 < 0.1 || l2 < 0.1){
+      continue;
+    }
+    const double cross = v1x * v2y - v1y * v2x;
+    const double dot = v1x * v2x + v1y * v2y;
+    const double dtheta = std::fabs(std::atan2(cross, dot));
+    const double avg_len = 0.5 * (l1 + l2);
+    const double kappa = 2.0 * std::sin(0.5 * dtheta) / avg_len;
+    if(std::isfinite(kappa) && kappa > max_kappa){
+      max_kappa = kappa;
+    }
+  }
+
+  if(max_kappa > 1e-4){
+    const double min_radius = 1.0 / max_kappa;
+    if(min_radius < mppi_curvature_min_radius_){
+      const double scaled = std::min(
+        vx_max * (min_radius / mppi_curvature_min_radius_),
+        std::sqrt(0.55 * min_radius));
+      curvature_cap = std::max(min_speed, std::min(vx_max, scaled));
+    }
+  }
+
+  return std::max(min_speed, std::min(heading_cap, curvature_cap));
+}
+
 double Local_Planner::mppiSpeedCap(const double allowed_max_linear_speed) const
 {
   const auto & config = mppi_controller_.config();
@@ -3089,8 +3223,13 @@ double Local_Planner::mppiSpeedCap(const double allowed_max_linear_speed) const
   if(allowed_max_linear_speed > 0.0){
     cruise_cap = std::min(cruise_cap, allowed_max_linear_speed);
   }
+  const double curvature_cap = mppiCurvatureSpeedCap();
+  if(curvature_cap > 0.0){
+    cruise_cap = std::min(cruise_cap, curvature_cap);
+  }
   return mppiGoalApproachSpeedCap(
-    getDistanceToGoal(), cruise_cap, mppi_goal_slowdown_distance_, config.vx_min);
+    getDistanceToGoal(), cruise_cap, mppi_goal_slowdown_distance_,
+    std::max(0.05, config.vx_min));
 }
 
 void Local_Planner::maybeLogMppiBlockedDiagnostics(

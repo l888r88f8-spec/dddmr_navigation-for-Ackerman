@@ -5,13 +5,34 @@
 # - mppi: 按车型与场景（grid / original / exploration）切换运动学限制、采样参数与完整评分模型
 
 ackermann:
+  cuboid:
+    flb: [0.50, 0.32, -0.32]
+    frb: [0.50, -0.32, -0.32]
+    flt: [0.50, 0.32, 0.55]
+    frt: [0.50, -0.32, 0.55]
+    blb: [-0.38, 0.32, -0.32]
+    brb: [-0.38, -0.32, -0.32]
+    blt: [-0.38, 0.32, 0.55]
+    brt: [-0.38, -0.32, 0.55]
+  perception_3d_global:
+    inscribed_radius: 0.52
+  grid_global_planner:
+    graph_a_star:
+      obstacle_penalty_distance_m: 1.6
+      obstacle_penalty_weight: 2.0
+    wheel_support:
+      offline_planar_collision_radius_m: 0.522
   global_planner:
-    raw_route_backend: "hybrid_a_star"
+    raw_route_backend: "graph_a_star"
   mppi:
     common:
       motion_model: "ackermann"
-      vx_min: 0.05
-      wz_max: 0.526
+      departure_lateral_offset: 0.42
+      vx_min: -0.35
+      wz_max: 1.0
+      curvature_lookahead_distance: 3.5
+      curvature_min_radius: 2.6
+      curvature_min_speed: 0.45
       structured_min_vx: 0.20
       temperature: 0.1
       gamma: 0.015
@@ -46,39 +67,40 @@ ackermann:
         threshold_to_consider: 0.5
         symmetric_yaw_tolerance: false
       PathAlignCritic:
-        cost_weight: 10.0
+        cost_weight: 18.0
         cost_power: 1
         threshold_to_consider: 0.5
         max_path_occupancy_ratio: 0.07
-        offset_from_furthest: 20
+        offset_from_furthest: 4
         trajectory_point_step: 2
         use_path_orientations: false
       PathFollowCritic:
-        cost_weight: 10.0
+        cost_weight: 8.0
         cost_power: 1
         threshold_to_consider: 0.5
-        offset_from_furthest: 6
+        offset_from_furthest: 5
       PathAngleCritic:
-        cost_weight: 2.2
+        cost_weight: 8.5
         cost_power: 1
         threshold_to_consider: 0.5
-        max_angle_to_furthest: 0.785398
+        max_angle_to_furthest: 0.30
         offset_from_furthest: 4
-        mode: 0
+        mode: 3
       PreferForwardCritic:
-        cost_weight: 5.0
+        cost_weight: 12.0
         cost_power: 1
         threshold_to_consider: 0.5
     grid:
-      vx_max: 2.0
-      wz_std: 0.18
+      vx_max: 1.5
+      wz_std: 0.32
+      prediction_horizon_sec: 2.2
       ObstaclesCritic:
         inflation_radius: 2.0
-        trajectory_point_step: 4
+        trajectory_point_step: 2
       GoalCritic:
         threshold_to_consider: 0.3
       PathAlignCritic:
-        trajectory_point_step: 4
+        trajectory_point_step: 2
       PathFollowCritic:
         threshold_to_consider: 0.3
     original:
@@ -89,11 +111,26 @@ ackermann:
       wz_std: 0.08
 
 diff_drive:
+  cuboid:
+    flb: [0.39, 0.25, -0.24]
+    frb: [0.39, -0.25, -0.24]
+    flt: [0.39, 0.25, 0.55]
+    frt: [0.39, -0.25, 0.55]
+    blb: [-0.39, 0.25, -0.24]
+    brb: [-0.39, -0.25, -0.24]
+    blt: [-0.39, 0.25, 0.55]
+    brt: [-0.39, -0.25, 0.55]
+  perception_3d_global:
+    inscribed_radius: 0.46
+  grid_global_planner:
+    wheel_support:
+      offline_planar_collision_radius_m: 0.465
   global_planner:
     raw_route_backend: "graph_a_star"
   mppi:
     common:
       motion_model: "diff_drive"
+      departure_lateral_offset: 0.35
       vx_min: 0.0
       wz_max: 1.5
       wz_std: 0.75
@@ -133,11 +170,11 @@ diff_drive:
         threshold_to_consider: 0.5
         symmetric_yaw_tolerance: false
       PathAlignCritic:
-        cost_weight: 12.0
+        cost_weight: 18.0
         cost_power: 1
         threshold_to_consider: 0.4
         max_path_occupancy_ratio: 0.07
-        offset_from_furthest: 5
+        offset_from_furthest: 2
         trajectory_point_step: 2
         use_path_orientations: false
       PathFollowCritic:
@@ -163,7 +200,7 @@ diff_drive:
         inflation_radius: 2.0
         trajectory_point_step: 4
       PathAlignCritic:
-        trajectory_point_step: 4
+        trajectory_point_step: 2
     original:
       vx_max: 1.0
       prediction_horizon_sec: 3.0

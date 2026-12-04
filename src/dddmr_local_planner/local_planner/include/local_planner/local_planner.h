@@ -387,6 +387,7 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       // Effective forward speed cap for the MPPI backends: the external
       // allowed speed and the linear goal-approach slowdown, whichever is
       // lower. Applied to candidate rejection and the reverse ceiling.
+      double mppiCurvatureSpeedCap() const;
       double mppiSpeedCap(double allowed_max_linear_speed) const;
       void updateMppiMeasuredTravelFromOdom(
         const nav_msgs::msg::Odometry & msg);
@@ -516,6 +517,9 @@ class Local_Planner : public rclcpp::Node, public dddmr_sys_core::RouteTrackingC
       // Distance from the goal at which the forward speed cap starts to ramp
       // down to vx_min; 0 disables the goal-approach slowdown.
       double mppi_goal_slowdown_distance_{2.5};
+      double mppi_curvature_lookahead_distance_{3.5};
+      double mppi_curvature_min_radius_{2.6};
+      double mppi_curvature_min_speed_{0.45};
       local_planner::MppiLateralProfileConfig mppi_lateral_profile_config_;
       local_planner::MppiMeasuredTravelTracker mppi_measured_travel_tracker_;
       local_planner::MppiEnvironmentBackend mppi_environment_backend_{

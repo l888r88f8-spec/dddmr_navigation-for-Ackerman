@@ -329,7 +329,8 @@ private:
     const std::vector<MppiPathPoint> & path,
     double x,
     double y,
-    std::size_t start_index = 0) const;
+    std::size_t start_index = 0,
+    double max_arc_m = 0.0) const;
   std::size_t furthestReachedPathIndex(const MppiCriticData & data) const;
 
   void scoreConstraintCritic(const MppiCriticData & data, MppiCriticResult * result) const;

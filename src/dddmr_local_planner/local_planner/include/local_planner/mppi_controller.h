@@ -392,12 +392,14 @@ private:
     const MppiControl & measured_speed,
     std::size_t sample_index,
     MppiBypassSide bypass_side,
-    MppiAvoidanceStage avoidance_stage) const;
+    MppiAvoidanceStage avoidance_stage,
+    double vx_max_override = -1.0) const;
   SampledSequence buildStructuredSequence(
     const MppiControl & measured_speed,
     std::size_t sample_index,
     MppiBypassSide bypass_side,
-    MppiAvoidanceStage avoidance_stage) const;
+    MppiAvoidanceStage avoidance_stage,
+    double vx_max_override = -1.0) const;
   SampledSequence buildReverseSequence(
     const MppiControl & measured_speed,
     std::size_t sample_index,

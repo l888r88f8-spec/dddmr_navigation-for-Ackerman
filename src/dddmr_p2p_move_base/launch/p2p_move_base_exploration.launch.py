@@ -35,7 +35,13 @@ def configure_vehicle(context, config_path):
         'cmd_vel_topic': f'/{robot}/cmd_vel',
     })
     profiles_path = Path(config_path).with_name('mppi_vehicle_profiles.yaml')
-    mppi_profile = yaml.safe_load(profiles_path.read_text(encoding='utf-8'))[robot]['mppi']
+    profile = yaml.safe_load(profiles_path.read_text(encoding='utf-8'))[robot]
+    if profile.get('cuboid'):
+        _merge_nested_dict(
+            settings['/**']['ros__parameters'].setdefault('cuboid', {}),
+            profile['cuboid'],
+        )
+    mppi_profile = profile['mppi']
     mppi = settings['local_planner']['ros__parameters']['mppi']
     for overrides in (mppi_profile['common'], mppi_profile.get('exploration', {})):
         _merge_nested_dict(mppi, overrides)

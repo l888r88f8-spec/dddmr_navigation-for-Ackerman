@@ -566,15 +566,21 @@ std::size_t MppiCriticManager::nearestPathIndex(
   const std::vector<MppiPathPoint> & path,
   const double x,
   const double y,
-  const std::size_t start_index) const
+  const std::size_t start_index,
+  const double max_arc_m) const
 {
   if(path.empty()){
     return 0;
   }
 
   std::size_t nearest = std::min(start_index, path.size() - 1);
-  double best = std::numeric_limits<double>::infinity();
-  for(std::size_t i = nearest; i < path.size(); ++i){
+  double best = distance(x, y, path[nearest].x, path[nearest].y);
+  double arc = 0.0;
+  for(std::size_t i = nearest + 1; i < path.size(); ++i){
+    arc += distance(path[i - 1].x, path[i - 1].y, path[i].x, path[i].y);
+    if(max_arc_m > 0.0 && arc > max_arc_m && (i - start_index) >= 2){
+      break;
+    }
     const double d = distance(x, y, path[i].x, path[i].y);
     if(d < best){
       best = d;
@@ -586,11 +592,15 @@ std::size_t MppiCriticManager::nearestPathIndex(
 
 std::size_t MppiCriticManager::furthestReachedPathIndex(const MppiCriticData & data) const
 {
+  constexpr double kInitialAnchorArcM = 3.5;
+  constexpr double kStepAdvanceArcM = 1.5;
   std::size_t furthest = 0;
   for(const auto & trajectory : data.trajectories){
     std::size_t search_from = 0;
-    for(const auto & point : trajectory.points){
-      search_from = nearestPathIndex(data.path, point.x, point.y, search_from);
+    for(std::size_t p = 0; p < trajectory.points.size(); ++p){
+      const auto & point = trajectory.points[p];
+      const double window = p == 0 ? kInitialAnchorArcM : kStepAdvanceArcM;
+      search_from = nearestPathIndex(data.path, point.x, point.y, search_from, window);
       furthest = std::max(furthest, search_from);
     }
   }
@@ -795,7 +805,8 @@ void MppiCriticManager::scorePathAlignCritic(
     std::size_t path_search_from = 0;
     for(std::size_t p = 0; p < trajectory.points.size(); p += step){
       const auto & point = trajectory.points[p];
-      path_search_from = nearestPathIndex(data.path, point.x, point.y, path_search_from);
+      const double window = p == 0 ? 3.5 : std::max(1.5, 0.75 * static_cast<double>(step));
+      path_search_from = nearestPathIndex(data.path, point.x, point.y, path_search_from, window);
       const auto & path_point = data.path[path_search_from];
       cost += distance(point.x, point.y, path_point.x, path_point.y);
       if(config_.path_align.use_path_orientations){
@@ -851,7 +862,7 @@ void MppiCriticManager::scorePathFollowCritic(
     // No target is invented when the route directly ahead of the vehicle is
     // blocked as well: a fully closed corridor has nothing to progress toward.
     const std::size_t robot_index =
-      nearestPathIndex(data.path, data.robot_x, data.robot_y, 0);
+      nearestPathIndex(data.path, data.robot_x, data.robot_y, 0, 3.5);
     double free_route_ahead = 0.0;
     std::size_t free_index = robot_index;
     while(data.path[free_index].obstacle_free &&

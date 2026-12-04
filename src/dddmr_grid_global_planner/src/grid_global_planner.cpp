@@ -407,6 +407,185 @@ nav_msgs::msg::Path BuildRosPath(
   return message;
 }
 
+bool SmoothGraphAStarPath(
+  const TerrainSnapshot & terrain,
+  const ObstacleDistanceField & distance_field,
+  double base_contact_height_m,
+  double min_clearance_m,
+  std::vector<PathPose> & path)
+{
+  if (path.size() < 4U) {
+    return false;
+  }
+
+  auto lookup_safe_point = [&](
+    const Point3 & ground_pt, double req_clearance,
+    Point3 & snapped, TerrainNodeId & node_id, double * out_dist = nullptr) -> bool
+    {
+      const TerrainNode * node = terrain.FindNodeForPoint(ground_pt);
+      if (!node || !distance_field.IsTraversable(node->id) ||
+        std::fabs(node->representative.z - ground_pt.z) > 0.25)
+      {
+        return false;
+      }
+      const double d = distance_field.DistanceM(node->id);
+      if (std::isfinite(d) && d < req_clearance) {
+        return false;
+      }
+      snapped = Point3{ground_pt.x, ground_pt.y, node->representative.z};
+      node_id = node->id;
+      if (out_dist != nullptr) {
+        *out_dist = d;
+      }
+      return true;
+    };
+
+  auto is_segment_safe = [&](
+    const Point3 & a, const Point3 & b, double req_clearance) -> bool
+    {
+      const double len = std::hypot(b.x - a.x, b.y - a.y);
+      const int steps = std::max(1, static_cast<int>(std::ceil(len / 0.15)));
+      for (int s = 1; s < steps; ++s) {
+        const double t = static_cast<double>(s) / static_cast<double>(steps);
+        const Point3 probe{
+          a.x + t * (b.x - a.x),
+          a.y + t * (b.y - a.y),
+          a.z + t * (b.z - a.z)};
+        Point3 snapped;
+        TerrainNodeId nid = 0U;
+        if (!lookup_safe_point(probe, req_clearance, snapped, nid)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+  const auto node_clearance = [&](const PathPose & pose) {
+      const double d = distance_field.DistanceM(pose.support_nodes[0]);
+      return std::isfinite(d) ? d : min_clearance_m;
+    };
+
+  // Pass 1: local line-of-sight shortcut with 0.20 m surface-snapped resampling.
+  std::vector<Point3> ground_pts;
+  std::vector<TerrainNodeId> node_ids;
+  std::vector<double> clearances;
+  ground_pts.reserve(path.size());
+  node_ids.reserve(path.size());
+  clearances.reserve(path.size());
+
+  const auto push_point = [&](
+    const Point3 & ground_pt, TerrainNodeId nid, double clearance)
+    {
+      ground_pts.push_back(ground_pt);
+      node_ids.push_back(nid);
+      clearances.push_back(clearance);
+    };
+
+  {
+    Point3 p0 = path.front().position;
+    p0.z -= base_contact_height_m;
+    push_point(p0, path.front().support_nodes[0], node_clearance(path.front()));
+  }
+
+  std::size_t cur = 0U;
+  while (cur + 1U < path.size()) {
+    Point3 p_cur = path[cur].position;
+    p_cur.z -= base_contact_height_m;
+    const double d_cur = node_clearance(path[cur]);
+    const std::size_t max_look = std::min(path.size() - 1U, cur + 12U);
+    std::size_t best_next = cur + 1U;
+    double best_req_clearance = std::min(min_clearance_m, std::min(d_cur, node_clearance(path[cur + 1U])));
+
+    for (std::size_t j = max_look; j > cur + 1U; --j) {
+      Point3 p_j = path[j].position;
+      p_j.z -= base_contact_height_m;
+      if (std::hypot(p_j.x - p_cur.x, p_j.y - p_cur.y) > 2.6) {
+        continue;
+      }
+      const double req = std::min(min_clearance_m, std::min(d_cur, node_clearance(path[j])));
+      if (is_segment_safe(p_cur, p_j, req)) {
+        best_next = j;
+        best_req_clearance = req;
+        break;
+      }
+    }
+
+    Point3 p_next = path[best_next].position;
+    p_next.z -= base_contact_height_m;
+    const double seg_len = std::hypot(p_next.x - p_cur.x, p_next.y - p_cur.y);
+    const int sub_steps = std::max(1, static_cast<int>(std::ceil(seg_len / 0.20)));
+    for (int s = 1; s < sub_steps; ++s) {
+      const double t = static_cast<double>(s) / static_cast<double>(sub_steps);
+      const Point3 probe{
+        p_cur.x + t * (p_next.x - p_cur.x),
+        p_cur.y + t * (p_next.y - p_cur.y),
+        p_cur.z + t * (p_next.z - p_cur.z)};
+      Point3 snapped;
+      TerrainNodeId nid = 0U;
+      double d = best_req_clearance;
+      if (lookup_safe_point(probe, best_req_clearance, snapped, nid, &d)) {
+        push_point(snapped, nid, std::isfinite(d) ? d : min_clearance_m);
+      }
+    }
+    push_point(p_next, path[best_next].support_nodes[0], node_clearance(path[best_next]));
+    cur = best_next;
+  }
+
+  // Pass 2: 6 iterations of guarded midpoint corner rounding.
+  for (int iter = 0; iter < 6; ++iter) {
+    for (std::size_t i = 1U; i + 1U < ground_pts.size(); ++i) {
+      const Point3 cand{
+        0.25 * ground_pts[i - 1U].x + 0.50 * ground_pts[i].x + 0.25 * ground_pts[i + 1U].x,
+        0.25 * ground_pts[i - 1U].y + 0.50 * ground_pts[i].y + 0.25 * ground_pts[i + 1U].y,
+        0.25 * ground_pts[i - 1U].z + 0.50 * ground_pts[i].z + 0.25 * ground_pts[i + 1U].z};
+      const double req = std::min(min_clearance_m, clearances[i]);
+      Point3 snapped;
+      TerrainNodeId nid = 0U;
+      double d = req;
+      if (lookup_safe_point(cand, req, snapped, nid, &d) &&
+        is_segment_safe(ground_pts[i - 1U], snapped, req) &&
+        is_segment_safe(snapped, ground_pts[i + 1U], req))
+      {
+        ground_pts[i] = snapped;
+        node_ids[i] = nid;
+        clearances[i] = std::isfinite(d) ? d : min_clearance_m;
+      }
+    }
+  }
+
+  // Pass 3: rebuild PathPose vector with updated cumulative distance and heading.
+  std::vector<PathPose> smoothed;
+  smoothed.reserve(ground_pts.size());
+  double cumulative = 0.0;
+  for (std::size_t i = 0U; i < ground_pts.size(); ++i) {
+    PathPose pose;
+    pose.position = Point3{
+      ground_pts[i].x,
+      ground_pts[i].y,
+      ground_pts[i].z + base_contact_height_m};
+    pose.support_nodes[0] = node_ids[i];
+    if (i > 0U) {
+      const auto & prev = smoothed.back().position;
+      cumulative += std::sqrt(
+        (pose.position.x - prev.x) * (pose.position.x - prev.x) +
+        (pose.position.y - prev.y) * (pose.position.y - prev.y) +
+        (pose.position.z - prev.z) * (pose.position.z - prev.z));
+    }
+    pose.cumulative_distance_m = cumulative;
+    smoothed.push_back(pose);
+  }
+  for (std::size_t i = 0U; i + 1U < smoothed.size(); ++i) {
+    const auto & cur_p = smoothed[i].position;
+    const auto & next_p = smoothed[i + 1U].position;
+    smoothed[i].heading = std::atan2(next_p.y - cur_p.y, next_p.x - cur_p.x);
+  }
+  if (smoothed.size() > 1U) {
+    smoothed.back().heading = smoothed[smoothed.size() - 2U].heading;
+  }
+  path = std::move(smoothed);
+  return true;
+}
+
 // Builds a bounded x/y/z float cloud for visualization. The algorithm does not
 // depend on PCL; the node package links PCL only for the wider navigation
 // workspace compatibility required by the vehicle stack.
@@ -4815,6 +4994,18 @@ void GridGlobalPlanner::RunPlanningJob(const PlanningJob & job)
       if (validation.path.empty() || !validation.snapshot) {
         finish(false, kResultLatestInvalid, "validated path is empty");
         return;
+      }
+      if (config_.search_backend == "graph_a_star" &&
+        validation.snapshot->fine_terrain() &&
+        validation.snapshot->distance_field() &&
+        SmoothGraphAStarPath(
+          *validation.snapshot->fine_terrain(),
+          *validation.snapshot->distance_field(),
+          config_.vehicle.base_contact_height_m,
+          std::max(0.20, config_.wheel.offline_planar_collision_radius_m + 0.15),
+          validation.path))
+      {
+        search.stages.push_back("graph_a_star_corner_smooth");
       }
 
       result->path =

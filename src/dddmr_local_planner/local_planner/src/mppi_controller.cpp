@@ -522,6 +522,10 @@ MppiResult MppiController::optimizeBatchImpl(
   }
 
   const double reverse_ceiling = reverseSpeedCeiling(runtime_speed_limit);
+  const double effective_vx_max =
+    (runtime_speed_limit > 0.0 && std::isfinite(runtime_speed_limit)) ?
+    std::max(config_.vx_min, std::min(config_.vx_max, runtime_speed_limit)) :
+    config_.vx_max;
 
   const auto entry_control_sequence = control_sequence_;
   const MppiBypassSide entry_bypass_side = latched_bypass_side_;
@@ -603,7 +607,7 @@ MppiResult MppiController::optimizeBatchImpl(
           params.vx_std = config_.vx_std;
           params.wz_std = config_.wz_std;
           params.vx_min = config_.vx_min;
-          params.vx_max = config_.vx_max;
+          params.vx_max = effective_vx_max;
           params.wz_max = config_.wz_max;
           params.max_steer = config_.max_steer;
           params.wheelbase = config_.wheelbase;
@@ -683,7 +687,8 @@ MppiResult MppiController::optimizeBatchImpl(
               measured_speed,
               sample,
               generation_bypass_side,
-              generation_avoidance_stage));
+              generation_avoidance_stage,
+              effective_vx_max));
           candidates.push_back(MppiCandidate{sampled_sequences.back().controls});
         }
         return true;
@@ -1472,13 +1477,18 @@ MppiController::SampledSequence MppiController::buildNoisedSequence(
   const MppiControl & measured_speed,
   const std::size_t sample_index,
   const MppiBypassSide bypass_side,
-  const MppiAvoidanceStage avoidance_stage) const
+  const MppiAvoidanceStage avoidance_stage,
+  const double vx_max_override) const
 {
+  const double effective_vx_max =
+    (vx_max_override > 0.0 && std::isfinite(vx_max_override)) ?
+    std::max(config_.vx_min, std::min(config_.vx_max, vx_max_override)) :
+    config_.vx_max;
   if(!use_debug_noise_for_test_ &&
     sample_index < activeStructuredCandidateCount(bypass_side))
   {
     return buildStructuredSequence(
-      measured_speed, sample_index, bypass_side, avoidance_stage);
+      measured_speed, sample_index, bypass_side, avoidance_stage, effective_vx_max);
   }
 
   SampledSequence sampled_sequence;
@@ -1499,7 +1509,9 @@ MppiController::SampledSequence MppiController::buildNoisedSequence(
     const MppiControl vx_only = constrainControl(
       previous,
       MppiControl{requested_vx, previous.wz},
-      dt);
+      dt,
+      config_.vx_min,
+      effective_vx_max);
     const double yaw_limit = yawRateLimit(vx_only.vx);
     const double angular_noise_scale = use_debug_noise_for_test_ ? 1.0 :
       (config_.wz_std > 1e-9 ? std::min(1.0, yaw_limit / config_.wz_std) : 0.0);
@@ -1525,8 +1537,13 @@ MppiController::SampledSequence MppiController::buildStructuredSequence(
   const MppiControl & measured_speed,
   const std::size_t sample_index,
   const MppiBypassSide bypass_side,
-  const MppiAvoidanceStage avoidance_stage) const
+  const MppiAvoidanceStage avoidance_stage,
+  const double vx_max_override) const
 {
+  const double effective_vx_max =
+    (vx_max_override > 0.0 && std::isfinite(vx_max_override)) ?
+    std::max(config_.vx_min, std::min(config_.vx_max, vx_max_override)) :
+    config_.vx_max;
   SampledSequence sampled_sequence;
   sampled_sequence.structured = true;
   auto & sequence = sampled_sequence.controls;
@@ -1583,7 +1600,7 @@ MppiController::SampledSequence MppiController::buildStructuredSequence(
   const double intensity = inplace_pivot ? 0.75 : profile.curvature_fraction;
   const bool s_curve = !has_latched_side && profile.s_curve;
   const double target_speed = std::min(
-    config_.vx_max,
+    effective_vx_max,
     config_.structured_min_vx * profile.speed_scale);
 
   const std::size_t active_steps =
@@ -1613,7 +1630,9 @@ MppiController::SampledSequence MppiController::buildStructuredSequence(
     const MppiControl vx_only = constrainControl(
       previous,
       MppiControl{requested_vx, previous.wz},
-      dt);
+      dt,
+      config_.vx_min,
+      effective_vx_max);
     if(has_latched_side){
       if(avoidance_stage == MppiAvoidanceStage::Bypass){
         switch(sample_index % 4){

@@ -76,6 +76,22 @@ def configure_vehicle(context, config_path, pcl_config_path=None):
         profiles_path = Path(config_path.perform(context)).with_name('mppi_vehicle_profiles.yaml')
         profile = yaml.safe_load(profiles_path.read_text(encoding='utf-8'))[robot]
 
+        if profile.get('cuboid'):
+            _merge_nested_dict(
+                settings['/**']['ros__parameters'].setdefault('cuboid', {}),
+                profile['cuboid'],
+            )
+        if profile.get('perception_3d_global') and 'perception_3d_global' in settings:
+            _merge_nested_dict(
+                settings['perception_3d_global']['ros__parameters'],
+                profile['perception_3d_global'],
+            )
+        if planner == 'grid' and profile.get('grid_global_planner'):
+            _merge_nested_dict(
+                settings[global_section]['ros__parameters'],
+                profile['grid_global_planner'],
+            )
+
         global_overrides = profile.get('global_planner', {})
         if global_overrides:
             _merge_nested_dict(settings[global_section]['ros__parameters'], global_overrides)

@@ -49,9 +49,14 @@ class PeerObstacleBridge(Node):
         inflation = self.declare_parameter("safety_inflation_m", 0.15).value
         if not all(math.isfinite(value) and value > 0 for value in (self.timeout, self.skew)):
             raise ValueError("invalid peer timing parameters")
-        defaults = [-0.38, 0.50, -0.32, 0.32, -0.10, 0.55]
-        self.shells = {name: surface(self.declare_parameter(name + ".cuboid", defaults).value, inflation)
-                       for name in ROBOTS}
+        defaults = {
+            "ackermann": [-0.38, 0.50, -0.32, 0.32, -0.10, 0.55],
+            "diff_drive": [-0.39, 0.39, -0.25, 0.25, -0.10, 0.55],
+        }
+        self.shells = {
+            name: surface(self.declare_parameter(name + ".cuboid", defaults[name]).value, inflation)
+            for name in ROBOTS
+        }
         self.cloud_publishers = {name: self.create_publisher(
             PointCloud2, "/" + name + "/coop/external_obstacles", SENSOR_QOS) for name in ROBOTS}
         self.tf = Buffer(node=self)

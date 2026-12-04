@@ -12,16 +12,16 @@
     marking_height: 0.8                                                          # 局部障碍裁剪最高相对高度（m）
     expected_sensor_time: 1.5                                                    # 共享传感器时间容忍（s）
 
-    # 车体包络（碰撞检测）
+    # 车体包络（碰撞检测；默认 DT01 Pro 差速车，ackermann 由 mppi_vehicle_profiles.yaml 覆盖）
     cuboid:
-      flb: [0.50, 0.32, -0.32]                                                   # front-left-bottom
-      frb: [0.50, -0.32, -0.32]                                                  # front-right-bottom
-      flt: [0.50, 0.32, 0.55]                                                    # front-left-top
-      frt: [0.50, -0.32, 0.55]                                                   # front-right-top
-      blb: [-0.38, 0.32, -0.32]                                                  # back-left-bottom
-      brb: [-0.38, -0.32, -0.32]                                                 # back-right-bottom
-      blt: [-0.38, 0.32, 0.55]                                                   # back-left-top
-      brt: [-0.38, -0.32, 0.55]                                                  # back-right-top
+      flb: [0.39, 0.25, -0.24]                                                   # front-left-bottom
+      frb: [0.39, -0.25, -0.24]                                                  # front-right-bottom
+      flt: [0.39, 0.25, 0.55]                                                    # front-left-top
+      frt: [0.39, -0.25, 0.55]                                                   # front-right-top
+      blb: [-0.39, 0.25, -0.24]                                                  # back-left-bottom
+      brb: [-0.39, -0.25, -0.24]                                                 # back-right-bottom
+      blt: [-0.39, 0.25, 0.55]                                                   # back-left-top
+      brt: [-0.39, -0.25, 0.55]                                                  # back-right-top
 
 p2p_move_base:
   ros__parameters:
@@ -86,7 +86,7 @@ local_planner:
       evaluation_distance: 0.0
       structured_candidate_count: 8
       structured_min_vx: 0.40
-      departure_lateral_offset: 0.42
+      departure_lateral_offset: 0.35
       iteration_count: 1
       temperature: 0.1
       gamma: 0.015
