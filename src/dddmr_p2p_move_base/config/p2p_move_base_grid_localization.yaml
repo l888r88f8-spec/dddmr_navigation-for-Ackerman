@@ -15,14 +15,14 @@
     marking_height: 0.6                                                          # 共享标记障碍高度上限（m）
     expected_sensor_time: 0.8                                                    # 共享传感器时间容忍（s）
 
-    # 车体包络（碰撞检测；默认 DT01 Pro 差速车，ackermann 由 mppi_vehicle_profiles.yaml 覆盖）
+    # 车体包络（碰撞检测；默认 DT01 Pro 差速车，离地间隙 45 mm；ackermann 由 mppi_vehicle_profiles.yaml 覆盖）
     cuboid: 
-      flb: [0.39, 0.25, -0.24]                                                   # front-left-bottom
-      frb: [0.39, -0.25, -0.24]                                                  # front-right-bottom
+      flb: [0.39, 0.25, -0.175]                                                  # front-left-bottom
+      frb: [0.39, -0.25, -0.175]                                                 # front-right-bottom
       flt: [0.39, 0.25, 0.55]                                                    # front-left-top
       frt: [0.39, -0.25, 0.55]                                                   # front-right-top
-      blb: [-0.39, 0.25, -0.24]                                                  # back-left-bottom
-      brb: [-0.39, -0.25, -0.24]                                                 # back-right-bottom
+      blb: [-0.39, 0.25, -0.175]                                                 # back-left-bottom
+      brb: [-0.39, -0.25, -0.175]                                                # back-right-bottom
       blt: [-0.39, 0.25, 0.55]                                                   # back-left-top
       brt: [-0.39, -0.25, 0.55]                                                  # back-right-top
 

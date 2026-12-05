@@ -137,17 +137,21 @@ ackermann:
 
 diff_drive:
   cuboid:
-    flb: [0.39, 0.25, -0.24]
-    frb: [0.39, -0.25, -0.24]
+    # base_contact_height = 0.22 m, 底盘离地间隙 45 mm -> 底面 z = -0.22 + 0.045 = -0.175 m
+    flb: [0.39, 0.25, -0.175]
+    frb: [0.39, -0.25, -0.175]
     flt: [0.39, 0.25, 0.55]
     frt: [0.39, -0.25, 0.55]
-    blb: [-0.39, 0.25, -0.24]
-    brb: [-0.39, -0.25, -0.24]
+    blb: [-0.39, 0.25, -0.175]
+    brb: [-0.39, -0.25, -0.175]
     blt: [-0.39, 0.25, 0.55]
     brt: [-0.39, -0.25, 0.55]
   perception_3d_global:
     inscribed_radius: 0.46
   grid_global_planner:
+    offline:
+      max_step_height_m: 0.045
+      max_slope_rad: 0.20
     wheel_support:
       offline_planar_collision_radius_m: 0.465
   global_planner:
@@ -157,6 +161,8 @@ diff_drive:
   mppi:
     common:
       motion_model: "diff_drive"
+      gpu_local_grid:
+        obstacle_min_height: 0.08
       departure_lateral_offset: 0.35
       vx_min: 0.0
       wz_max: 1.5
