@@ -34,6 +34,7 @@ class Vehicle:
     lease: int = 0
     recover: bool = False
     seen: bool = False
+    handshook: bool = False
 
 
 @dataclass
@@ -188,7 +189,9 @@ class Coordinator(Node):
 
     def try_recover(self, name):
         robot = self.mission.robots[name]
-        if not robot.online or not robot.healthy or not self.stopped(name) or name in self.flights:
+        health = self.external_health(self.vehicles[name])
+        health_ok = health is None or health.health_state in (health.HEALTHY, health.CAMERA_LOST)
+        if not health_ok or not self.stopped(name) or name in self.flights:
             return False
         self.vehicles[name].recover = True
         return True
@@ -196,6 +199,7 @@ class Coordinator(Node):
     def fault(self, name):
         self.mission.robots[name].locked = True
         self.vehicles[name].recover = False
+        self.vehicles[name].handshook = True
         flight = self.flights.get(name)
         if flight is not None and flight.disposition != "cancel":
             if flight.disposition != "takeover":
@@ -240,8 +244,22 @@ class Coordinator(Node):
             health.HEALTHY, health.CAMERA_LOST))
         vehicle.seen = vehicle.seen or robot.online
         lease_ok = vehicle.motion is not None and monotonic() - vehicle.motion_at < self.timeout
-        if vehicle.recover and lease_ok and not vehicle.motion.locked:
-            robot.locked, vehicle.recover = False, False
+        if lease_ok and not vehicle.motion.locked:
+            vehicle.handshook = True
+            if vehicle.recover:
+                robot.locked, vehicle.recover = False, False
+        # Auto-recover an idle stationary board whose motion_guard locked solely due to
+        # a coordinator restart generating a new authority_id (never bypasses real faults).
+        startup_authority_lock = (
+            not vehicle.handshook and not robot.locked and name not in self.flights
+            and lease_ok and vehicle.motion.locked
+        )
+        if startup_authority_lock:
+            if (vehicle.motion.stopped and not vehicle.motion.nav_permitted
+                    and not vehicle.motion.manual_active
+                    and (health is None or health.health_state in (health.HEALTHY, health.CAMERA_LOST))):
+                vehicle.recover = True
+            return
         if (name in self.flights and (not robot.healthy or not robot.pose_valid or not lease_ok
                                      or not self.action_clients[name].server_is_ready())
                 or not robot.locked and (vehicle.seen and not robot.online
