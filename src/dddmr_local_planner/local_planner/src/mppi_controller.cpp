@@ -1132,10 +1132,19 @@ void MppiController::regenerateNoise()
   std::normal_distribution<double> wz_dist(0.0, config_.wz_std);
 
   noise_.assign(config_.batch_size, std::vector<MppiControl>(config_.time_steps));
-  for(std::size_t sample = 0; sample < config_.batch_size; ++sample){
+  // Antithetic ±wz pairing across consecutive sample pairs (2k, 2k+1) matching
+  // mppi_math::generatedNoise so CPU and CUDA share exact zero angular bias.
+  for(std::size_t sample = 0; sample < config_.batch_size; sample += 2){
+    const bool has_pair = (sample + 1) < config_.batch_size;
     for(std::size_t step = 0; step < config_.time_steps; ++step){
-      noise_[sample][step].vx = vx_dist(generator_);
-      noise_[sample][step].wz = wz_dist(generator_);
+      const double nvx = vx_dist(generator_);
+      const double nwz = has_pair ? wz_dist(generator_) : 0.0;
+      noise_[sample][step].vx = nvx;
+      noise_[sample][step].wz = nwz;
+      if(has_pair){
+        noise_[sample + 1][step].vx = nvx;
+        noise_[sample + 1][step].wz = -nwz;
+      }
     }
   }
 }

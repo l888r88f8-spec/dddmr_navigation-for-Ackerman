@@ -204,7 +204,7 @@ local_planner:
       wheelbase: 0.550                                          # 实车轴距（m，当前 Hunter SE 驱动 HunterSEParams）
       max_steer: 0.3270520925102273                                          # 虚拟中央最大转角（rad）= HunterSEParams 0.3270520925102273；由前轮内角22°、轴距0.550、轮距0.520推导，R≈1.6213 m
       seed: 7                                                   # 固定 seed，保证离线测试可复现
-      regenerate_noises: false                                  # 与 Nav2 默认一致，跨周期复用噪声以稳定绕障方向
+      regenerate_noises: true                                   # 每周期递增 GPU 噪声代次（零开销），结合 ±wz 对偶采样消除固定噪声极限环偏置
       use_perception_blocked_preemption: false                  # MPPI 避障时不让路径阻塞意见提前触发重规划，由 critic 体系判断是否可绕行
       gpu_local_grid:
         cloud_qos: "sensor_data"                                # 输入话题和超时继承顶部 input_cloud_topic / expected_sensor_time；sensor_data | reliable

@@ -66,15 +66,6 @@ struct MppiConfig
   double wz_std = 0.25;
   double vx_min = 0.05;
   double vx_max = 0.8;
-  // Distance-parameterized collision probe. The time-parameterized rollout
-  // above stops at |vx| * time_steps * model_dt, so at low speed it never
-  // reaches the obstacle it is creeping toward and the collision term cannot
-  // act. The probe continues the terminal command as a constant-curvature arc
-  // sampled by arc length, collision-only (no clearance query), and exits on
-  // the first contact. Zero disables it.
-  double evaluation_distance = 6.5;  // m
-  double evaluation_step = 0.15;     // m
-  std::size_t evaluation_max_points = 64;
   // Recovery is opt-in and only starts after forward infeasibility.
   bool reverse_recovery_enabled = false;
   double reverse_max_speed = 0.15;

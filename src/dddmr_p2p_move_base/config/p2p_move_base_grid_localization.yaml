@@ -221,7 +221,7 @@ local_planner:
     controller_frequency: 20.0                                                   # 控制循环频率（Hz）
     controller_backend: "mppi"                                                   # 控制后端 legacy_rollout / mppi
     local_reference:
-      forward_distance: 10.0                                                     # 局部跟踪轨迹前向参考窗口（m）
+      forward_distance: 7.0                                                      # 局部跟踪轨迹前向参考窗口（m）
       backward_distance: 1.0                                                     # 后向保留窗口长度（m）
 
     # 剪裁锚点
@@ -242,9 +242,6 @@ local_planner:
     # 局部控制后端参数: mppi
     mppi:
       prediction_horizon_sec: 3.5                                                # MPPI 预测时域（s），仅决定控制序列长度
-      evaluation_distance: 0.0                                                   # 距离通道长度（m）：按弧长外推的碰撞探测距离，与车速无关
-      evaluation_step: 0.15                                                      # 距离通道采样间距（m）
-      evaluation_max_points: 64                                                  # 距离通道单条候选的采样点上限
       model_dt: 0.05                                                             # MPPI 模型步长（s）；与 20Hz controller_period 对齐以启用控制序列 shift
       batch_size: 256                                                            # 采样批量；点云 KDTree 查询较重，优先保证实时预算
       compute_backend: cuda                                                      # cuda: GPU局部栅格+CUDA MPPI；cpu: CPU平面栅格+CPU MPPI
@@ -253,7 +250,7 @@ local_planner:
       structured_min_vx: 0.40                                                    # 结构化绕障模板最低目标速度，静止启动时仍可产生可分类的横向位移
       departure_lateral_offset: 0.35                                             # 绕障侧向脱离阈值（m）= 半车宽 0.25 + 碰撞裕度 0.10（ackermann 由 profile 覆盖）
       iteration_count: 1                                                         # 与 Nav2 默认一致，通常 1 次迭代即可
-      temperature: 0.1                                                           # MPPI softmax 温度；降低后更跟随低代价绕障样本，减少左右平均抵消
+      temperature: 0.25                                                          # MPPI softmax 温度；方向锁存已防止绕障左右平均，避免过低导致单样本主导偏置
       gamma: 0.015                                                               # 控制能量项权重
       vx_std: 0.2                                                                # 线速度高斯噪声标准差
       wz_std: 0.40                                                               # 双轮差速角速度噪声标准差，支持原地转向与大曲率绕障
@@ -274,8 +271,8 @@ local_planner:
       az_max: 3.5                                                                # 最大角加速度，保持初始转向采样有足够响应
       wheelbase: 0.550                                                           # 仅 ackermann 模式使用；diff_drive 模式下不生效
       max_steer: 0.3270520925102273                                              # 仅 ackermann 模式使用；diff_drive 模式下不生效
-      seed: 7                                                                    # 固定 seed，保证离线测试可复现
-      regenerate_noises: false                                                   # 与 Nav2 默认一致，跨周期复用噪声以稳定绕障方向
+      seed: 7                                                                    # 固定初始 seed，保证离线测试可复现
+      regenerate_noises: true                                                    # 每周期递增 GPU 噪声代次（零开销），结合 ±wz 对偶采样消除固定噪声极限环偏置
       use_perception_blocked_preemption: false                                   # MPPI 避障时不让路径阻塞意见提前触发重规划，由 critic 体系判断是否可绕行
       gpu_local_grid:
         cloud_qos: "sensor_data"                                                 # 输入话题和超时继承顶部 input_cloud_topic / expected_sensor_time；sensor_data | reliable

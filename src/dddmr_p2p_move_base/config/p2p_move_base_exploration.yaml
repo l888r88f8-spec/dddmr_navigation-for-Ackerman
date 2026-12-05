@@ -83,12 +83,11 @@ local_planner:
       batch_size: 256
       compute_backend: cuda
       motion_model: "diff_drive"
-      evaluation_distance: 0.0
       structured_candidate_count: 8
       structured_min_vx: 0.40
       departure_lateral_offset: 0.35
       iteration_count: 1
-      temperature: 0.1
+      temperature: 0.25
       gamma: 0.015
       vx_std: 0.2
       wz_std: 0.40
@@ -110,7 +109,7 @@ local_planner:
       wheelbase: 0.550
       max_steer: 0.3270520925102273
       seed: 7
-      regenerate_noises: false
+      regenerate_noises: true
       use_perception_blocked_preemption: false
       critics: ["ConstraintCritic", "ObstaclesCritic", "GoalCritic", "GoalAngleCritic", "PathAlignCritic", "PathFollowCritic", "PathAngleCritic", "PreferForwardCritic"]
 

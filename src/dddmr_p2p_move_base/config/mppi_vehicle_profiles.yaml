@@ -55,7 +55,7 @@ ackermann:
         max_duration_sec: 20.0
         cooldown_sec: 1.5
       structured_min_vx: 0.65
-      temperature: 0.1
+      temperature: 0.25
       gamma: 0.008
       critics:
         - "ConstraintCritic"
@@ -88,7 +88,7 @@ ackermann:
         threshold_to_consider: 0.5
         symmetric_yaw_tolerance: false
       PathAlignCritic:
-        cost_weight: 10.0
+        cost_weight: 24.0
         cost_power: 1
         threshold_to_consider: 0.5
         max_path_occupancy_ratio: 0.07
@@ -96,16 +96,16 @@ ackermann:
         trajectory_point_step: 2
         use_path_orientations: false
       PathFollowCritic:
-        cost_weight: 12.0
+        cost_weight: 7.0
         cost_power: 1
         threshold_to_consider: 0.3
-        offset_from_furthest: 12
+        offset_from_furthest: 6
       PathAngleCritic:
         cost_weight: 10.5
         cost_power: 1
         threshold_to_consider: 0.5
-        max_angle_to_furthest: 0.20
-        offset_from_furthest: 8
+        max_angle_to_furthest: 0.785
+        offset_from_furthest: 6
         mode: 3
       PreferForwardCritic:
         cost_weight: 12.0
@@ -114,7 +114,7 @@ ackermann:
     grid:
       vx_max: 2.0
       wz_std: 0.45
-      prediction_horizon_sec: 2.2
+      prediction_horizon_sec: 2.5
       ObstaclesCritic:
         inflation_radius: 2.0
         trajectory_point_step: 2
@@ -158,7 +158,7 @@ diff_drive:
       az_max: 6.0
       structured_candidate_count: 10
       structured_min_vx: 0.40
-      temperature: 0.1
+      temperature: 0.25
       gamma: 0.008
       critics:
         - "ConstraintCritic"
@@ -191,7 +191,7 @@ diff_drive:
         threshold_to_consider: 0.5
         symmetric_yaw_tolerance: false
       PathAlignCritic:
-        cost_weight: 18.0
+        cost_weight: 24.0
         cost_power: 1
         threshold_to_consider: 0.4
         max_path_occupancy_ratio: 0.07
@@ -207,7 +207,7 @@ diff_drive:
         cost_weight: 12.0
         cost_power: 1
         threshold_to_consider: 0.4
-        max_angle_to_furthest: 0.28
+        max_angle_to_furthest: 0.785
         offset_from_furthest: 6
         mode: 3
       PreferForwardCritic:

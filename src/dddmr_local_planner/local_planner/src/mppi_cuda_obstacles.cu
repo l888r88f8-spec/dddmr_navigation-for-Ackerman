@@ -60,12 +60,8 @@ struct GpuConfig
 {
   double model_dt;
   double inflation_radius;
-  double evaluation_distance;
-  double evaluation_step;
   std::size_t trajectory_point_step;
-  std::size_t evaluation_max_points;
   int check_every_obstacle_point;
-  int skip_inplace_rotation_probe;
 };
 
 struct GpuPose
@@ -838,95 +834,10 @@ __global__ void planarProbeKernel(
   }
   const std::size_t control_start = control_starts[candidate];
   const std::size_t control_count = control_counts[candidate];
-  if(control_count == 0 ||
-     !(config.evaluation_distance > 1e-3) ||
-     !(config.evaluation_step > 1e-3) || view.point_count == 0 ||
-     probe_capacity == 0)
-  {
+  if(control_count == 0 || view.point_count == 0 || probe_capacity == 0){
     return;
   }
-  bool time_channel_collided = false;
-  const std::size_t output_start = point_starts[candidate];
-  for(std::size_t index = 0; index < control_count; ++index){
-    if(trajectory_points[output_start + index].in_collision != 0u){
-      time_channel_collided = true;
-      break;
-    }
-  }
-  if(time_channel_collided){
-    return;
-  }
-  const GpuPlanarPose terminal_pose = loadPlanarPose(
-    poses, candidate * pose_stride + control_count - 1);
-  double probe_x = terminal_pose.x;
-  double probe_y = terminal_pose.y;
-  double probe_yaw = terminal_pose.yaw;
-  const MppiControl terminal = controls[control_start + control_count - 1];
-  if(config.skip_inplace_rotation_probe != 0 &&
-     fabs(terminal.vx) < 0.05 && fabs(terminal.wz) > 1e-3)
-  {
-    return;
-  }
-  const double direction = terminal.vx >= 0.0 ? 1.0 : -1.0;
-  const double curvature =
-    fabs(terminal.vx) > 1e-6 ? terminal.wz / terminal.vx : 0.0;
-  const double step = fmax(0.02, config.evaluation_step);
-  const std::size_t limit = config.evaluation_max_points > 0 ?
-    config.evaluation_max_points : 1;
-  double arc = 0.0;
-  std::size_t probe_index = probe_starts[candidate];
-  std::size_t produced = 0;
-  while(arc < config.evaluation_distance && produced < limit &&
-    produced < probe_capacity)
-  {
-    const double next_arc = fmin(arc + step, config.evaluation_distance);
-    const double ds_signed = direction * (next_arc - arc);
-    arc = next_arc;
-    const double dtheta = curvature * ds_signed;
-    if(fabs(curvature) > 1e-9){
-      probe_x += (sin(probe_yaw + dtheta) - sin(probe_yaw)) / curvature;
-      probe_y -= (cos(probe_yaw + dtheta) - cos(probe_yaw)) / curvature;
-    }
-    else{
-      probe_x += ds_signed * cos(probe_yaw);
-      probe_y += ds_signed * sin(probe_yaw);
-    }
-    probe_yaw = deviceNormalizeAngle(probe_yaw + dtheta);
-
-    const MppiPlanarBodyTrig trig = mppiPlanarBodyTrig(probe_yaw);
-    bool evaluated = false;
-    bool in_collision = false;
-    double unused_clearance = CUDART_INF;
-    unsigned long long collision_cell_checks = 0;
-    unsigned long long collision_point_checks = 0;
-    unsigned long long clearance_cell_checks = 0;
-    unsigned long long clearance_point_checks = 0;
-    planarQuery(
-      view, body, probe_x, probe_y, trig, -1.0,
-      evaluated, in_collision, unused_clearance,
-      collision_cell_checks, collision_point_checks,
-      clearance_cell_checks, clearance_point_checks, overflow);
-    GpuTrajectoryPoint & output = probe_points[probe_index++];
-    output.x = probe_x;
-    output.y = probe_y;
-    output.yaw = probe_yaw;
-    output.obstacle_clearance = CUDART_INF;
-    output.in_collision = in_collision ? 1u : 0u;
-    output.collision_evaluated = evaluated ? 1u : 0u;
-    output.collision_node_checks = collision_cell_checks;
-    output.collision_point_checks = collision_point_checks;
-    output.clearance_node_checks = 0;
-    output.clearance_point_checks = 0;
-    ++produced;
-    probe_counts[candidate] = produced;
-    if(in_collision){
-      probe_first_block_m[candidate] = arc;
-      break;
-    }
-    if(*overflow != 0u){
-      return;
-    }
-  }
+  return;
 }
 
 __global__ void rolloutKernel(
@@ -1026,81 +937,6 @@ __global__ void rolloutKernel(
 
   probe_counts[candidate] = 0;
   probe_first_block_m[candidate] = -1.0;
-  if(control_count == 0 || time_channel_collided ||
-     !(config.evaluation_distance > 1e-3) ||
-     !(config.evaluation_step > 1e-3) || point_count == 0 ||
-     probe_capacity == 0)
-  {
-    return;
-  }
-  double probe_x = x;
-  double probe_y = y;
-  double probe_yaw = yaw;
-  const MppiControl terminal = controls[control_start + control_count - 1];
-  if(config.skip_inplace_rotation_probe != 0 &&
-     fabs(terminal.vx) < 0.05 && fabs(terminal.wz) > 1e-3)
-  {
-    return;
-  }
-  const double direction = terminal.vx >= 0.0 ? 1.0 : -1.0;
-  const double curvature =
-    fabs(terminal.vx) > 1e-6 ? terminal.wz / terminal.vx : 0.0;
-  const double step = fmax(0.02, config.evaluation_step);
-  const std::size_t limit = config.evaluation_max_points > 0 ?
-    config.evaluation_max_points : 1;
-  double arc = 0.0;
-  std::size_t probe_index = probe_starts[candidate];
-  std::size_t produced = 0;
-  while(arc < config.evaluation_distance && produced < limit &&
-    produced < probe_capacity)
-  {
-    const double next_arc = fmin(arc + step, config.evaluation_distance);
-    const double ds_signed = direction * (next_arc - arc);
-    arc = next_arc;
-    const double dtheta = curvature * ds_signed;
-    if(fabs(curvature) > 1e-9){
-      probe_x += (sin(probe_yaw + dtheta) - sin(probe_yaw)) / curvature;
-      probe_y -= (cos(probe_yaw + dtheta) - cos(probe_yaw)) / curvature;
-    }
-    else{
-      probe_x += ds_signed * cos(probe_yaw);
-      probe_y += ds_signed * sin(probe_yaw);
-    }
-    probe_yaw = deviceNormalizeAngle(probe_yaw + dtheta);
-
-    GpuCuboid cuboid;
-    const bool geometry_valid = transformAndBuildCuboid(
-      local_vertices, local_vertex_count,
-      GpuPose{probe_x, probe_y, z, probe_yaw}, cuboid);
-    unsigned long long node_checks = 0;
-    unsigned long long point_checks = 0;
-    bool in_collision = false;
-    if(geometry_valid){
-      in_collision = collisionQuery(
-        cuboid, nodes, node_count, point_indices, point_index_count, points,
-        point_count, node_checks, point_checks, overflow);
-    }
-    GpuTrajectoryPoint & output = probe_points[probe_index++];
-    output.x = probe_x;
-    output.y = probe_y;
-    output.yaw = probe_yaw;
-    output.obstacle_clearance = CUDART_INF;
-    output.in_collision = in_collision ? 1u : 0u;
-    output.collision_evaluated = geometry_valid ? 1u : 0u;
-    output.collision_node_checks = node_checks;
-    output.collision_point_checks = point_checks;
-    output.clearance_node_checks = 0;
-    output.clearance_point_checks = 0;
-    ++produced;
-    probe_counts[candidate] = produced;
-    if(in_collision){
-      probe_first_block_m[candidate] = arc;
-      break;
-    }
-    if(*overflow != 0u){
-      return;
-    }
-  }
 }
 
 MppiTrajectoryPoint toTrajectoryPoint(const GpuTrajectoryPoint & point)
@@ -1350,9 +1186,7 @@ public:
     }
     if(!std::isfinite(config.model_dt) ||
        !std::isfinite(config.inflation_radius) ||
-       config.inflation_radius < 0.0 ||
-       !std::isfinite(config.evaluation_distance) ||
-       !std::isfinite(config.evaluation_step))
+       config.inflation_radius < 0.0)
     {
       error = "obstacle rollout config contains an invalid scalar";
       return false;
@@ -1398,44 +1232,9 @@ public:
       total_points += control_counts[i];
     }
 
-    const bool probe_enabled =
-      point_count_ > 0 && config.evaluation_distance > 1e-3 &&
-      config.evaluation_step > 1e-3;
-    std::size_t per_candidate_probe = 0;
-    if(probe_enabled){
-      const double effective_step = std::max(0.02, config.evaluation_step);
-      const double raw_count =
-        std::ceil(config.evaluation_distance / effective_step);
-      if(!std::isfinite(raw_count) || raw_count > 10000000.0){
-        error = "distance probe would require an unsafe number of points";
-        return false;
-      }
-      const std::size_t arc_count = std::max<std::size_t>(
-        1, static_cast<std::size_t>(raw_count));
-      const std::size_t limit = config.evaluation_max_points > 0 ?
-        config.evaluation_max_points : 1;
-      // The +1 slot covers one extra floating-point iteration of the arc loop:
-      // the accumulated arc can land a rounding step below evaluation_distance
-      // after ceil(distance / step) samples, so the loop may produce one more
-      // point. Without this slot a future simplification of the bound check
-      // could truncate probe points.
-      per_candidate_probe = std::min(arc_count + 1, limit);
-    }
-    std::vector<std::size_t> probe_starts(candidates.size());
-    std::size_t total_probes = 0;
-    for(std::size_t i = 0; i < candidates.size(); ++i){
-      probe_starts[i] = total_probes;
-      if(control_counts[i] == 0 || !probe_enabled){
-        continue;
-      }
-      if(per_candidate_probe > std::numeric_limits<std::size_t>::max() -
-         total_probes)
-      {
-        error = "probe point count overflow";
-        return false;
-      }
-      total_probes += per_candidate_probe;
-    }
+    constexpr std::size_t per_candidate_probe = 0;
+    std::vector<std::size_t> probe_starts(candidates.size(), 0);
+    constexpr std::size_t total_probes = 0;
 
     if(!ensureCapacity(local_vertices_, local_vertex_capacity_, local.size(), error) ||
        !ensureCapacity(controls_, control_capacity_, flat_controls.size(), error) ||
@@ -1483,14 +1282,9 @@ public:
     GpuConfig gpu_config;
     gpu_config.model_dt = config.model_dt;
     gpu_config.inflation_radius = config.inflation_radius;
-    gpu_config.evaluation_distance = config.evaluation_distance;
-    gpu_config.evaluation_step = config.evaluation_step;
     gpu_config.trajectory_point_step = config.trajectory_point_step;
-    gpu_config.evaluation_max_points = config.evaluation_max_points;
     gpu_config.check_every_obstacle_point =
       config.check_every_obstacle_point ? 1 : 0;
-    gpu_config.skip_inplace_rotation_probe =
-      config.skip_inplace_rotation_probe ? 1 : 0;
     const GpuPose gpu_pose{
       initial_pose.x, initial_pose.y, initial_pose.z, initial_pose.yaw};
     const MppiCudaLaunchGeometry launch =
@@ -1798,9 +1592,7 @@ public:
     // non-positive radius as collision-only, and the device query applies the
     // same rule. Only the scalars with no CPU fallback semantics are
     // validated here.
-    if(!std::isfinite(config.model_dt) ||
-       !std::isfinite(config.evaluation_distance) ||
-       !std::isfinite(config.evaluation_step))
+    if(!std::isfinite(config.model_dt))
     {
       error = "planar obstacle rollout config contains an invalid scalar";
       return false;
@@ -1848,48 +1640,10 @@ public:
       pose_count = candidates.size() * pose_stride;
     }
 
-    const bool probe_enabled =
-      planar_point_count_ > 0 && config.evaluation_distance > 1e-3 &&
-      config.evaluation_step > 1e-3;
-    std::size_t per_candidate_probe = 0;
-    if(probe_enabled){
-      const double effective_step = std::max(0.02, config.evaluation_step);
-      const double raw_count =
-        std::ceil(config.evaluation_distance / effective_step);
-      if(!std::isfinite(raw_count) || raw_count > 10000000.0){
-        error = "planar distance probe would require an unsafe number of points";
-        return false;
-      }
-      const std::size_t arc_count = std::max<std::size_t>(
-        1, static_cast<std::size_t>(raw_count));
-      const std::size_t limit = config.evaluation_max_points > 0 ?
-        config.evaluation_max_points : 1;
-      // The +1 slot covers one extra floating-point iteration of the arc loop:
-      // the accumulated arc can land a rounding step below evaluation_distance
-      // after ceil(distance / step) samples, so the loop may produce one more
-      // point. Without this slot a future simplification of the bound check
-      // could truncate probe points.
-      per_candidate_probe = std::min(arc_count + 1, limit);
-    }
+    constexpr std::size_t per_candidate_probe = 0;
     std::vector<std::size_t> probe_starts;
-    std::size_t total_probes = 0;
-    if(probe_enabled){
-      probe_starts.resize(candidates.size());
-      for(std::size_t i = 0; i < candidates.size(); ++i){
-        probe_starts[i] = total_probes;
-        if(control_counts[i] == 0){
-          continue;
-        }
-        if(per_candidate_probe > std::numeric_limits<std::size_t>::max() -
-           total_probes)
-        {
-          error = "planar probe point count overflow";
-          return false;
-        }
-        total_probes += per_candidate_probe;
-      }
-    }
-    const bool run_probes = total_probes > 0;
+    constexpr std::size_t total_probes = 0;
+    constexpr bool run_probes = false;
 
     if(!ensureCapacity(controls_, control_capacity_, flat_controls.size(), error) ||
        !ensureCapacity(control_starts_, control_start_capacity_, control_starts.size(), error) ||
@@ -1938,14 +1692,9 @@ public:
     GpuConfig gpu_config;
     gpu_config.model_dt = config.model_dt;
     gpu_config.inflation_radius = config.inflation_radius;
-    gpu_config.evaluation_distance = config.evaluation_distance;
-    gpu_config.evaluation_step = config.evaluation_step;
     gpu_config.trajectory_point_step = config.trajectory_point_step;
-    gpu_config.evaluation_max_points = config.evaluation_max_points;
     gpu_config.check_every_obstacle_point =
       config.check_every_obstacle_point ? 1 : 0;
-    gpu_config.skip_inplace_rotation_probe =
-      config.skip_inplace_rotation_probe ? 1 : 0;
     MppiPlanarObstacleGridView planar_view;
     planar_view.cell_offsets = planar_offsets_;
     planar_view.points_xy = planar_points_xy_;

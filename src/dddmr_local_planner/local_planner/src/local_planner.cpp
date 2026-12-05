@@ -533,22 +533,6 @@ void Local_Planner::initial(
     return this->get_parameter(param_name).as_bool();
   };
 
-  // Declared here so the value is visible even before the first optimization.
-  this->declare_parameter("mppi.evaluation_distance", rclcpp::ParameterValue(6.5));
-  this->declare_parameter("mppi.evaluation_step", rclcpp::ParameterValue(0.15));
-  this->declare_parameter("mppi.evaluation_max_points", rclcpp::ParameterValue(64));
-  mppi_config.evaluation_distance =
-    std::max(0.0, this->get_parameter("mppi.evaluation_distance").as_double());
-  mppi_config.evaluation_step =
-    std::max(0.02, this->get_parameter("mppi.evaluation_step").as_double());
-  mppi_config.evaluation_max_points = static_cast<std::size_t>(
-    std::max<int64_t>(1, this->get_parameter("mppi.evaluation_max_points").as_int()));
-  RCLCPP_INFO(
-    this->get_logger().get_child(name_),
-    "mppi distance probe: range=%.2f m step=%.2f m max_points=%zu",
-    mppi_config.evaluation_distance, mppi_config.evaluation_step,
-    mppi_config.evaluation_max_points);
-
   this->get_parameter("mppi.prediction_horizon_sec", mppi_prediction_horizon_sec);
   this->get_parameter("mppi.model_dt", mppi_config.model_dt);
   mppi_config.controller_period = 1.0 / std::max(1e-3, controller_frequency_);
@@ -1103,9 +1087,6 @@ void Local_Planner::initial(
   pub_best_trajectory_markers_ =
     this->create_publisher<visualization_msgs::msg::MarkerArray>(
     "debug/best_trajectory_markers", debug_path_qos);
-  pub_best_trajectory_probe_pose_ =
-    this->create_publisher<geometry_msgs::msg::PoseArray>(
-    "best_trajectory_probe", debug_path_qos);
   pub_accepted_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("accepted_trajectory", 1);
   pub_best_trajectory_pose_ = this->create_publisher<geometry_msgs::msg::PoseArray>("best_trajectory", 2);
   pub_trajectory_pose_array_ = this->create_publisher<geometry_msgs::msg::PoseArray>("trajectory", 2);
@@ -2489,131 +2470,7 @@ MppiScoredTrajectory Local_Planner::buildMppiScoredTrajectory(
     ++point_index;
   }
 
-  // Distance-parameterized collision probe: continue the terminal command as
-  // an arc so a creeping candidate still reaches the obstacle its time
-  // rollout never approached. Shared with the debug publisher, which appends
-  // the same tail to /debug/best_trajectory.
-  if(!collision_only && !controls.empty() && !time_channel_collided){
-    geometry_msgs::msg::Pose terminal_pose;
-    terminal_pose.position.x = x;
-    terminal_pose.position.y = y;
-    terminal_pose.position.z = z;
-    tf2::Quaternion terminal_q;
-    terminal_q.setRPY(0.0, 0.0, yaw);
-    terminal_pose.orientation = tf2::toMsg(terminal_q);
-    trajectory.probe_points = buildMppiDistanceProbe(
-      terminal_pose, controls.back(), obstacle_snapshot,
-      &trajectory.probe_first_block_m, planar_scene);
-  }
-
   return trajectory;
-}
-
-std::vector<MppiTrajectoryPoint> Local_Planner::buildMppiDistanceProbe(
-  const geometry_msgs::msg::Pose & terminal_pose,
-  const MppiControl & terminal,
-  const MppiObstacleSnapshot & obstacle_snapshot,
-  double * first_block_m,
-  const MppiPlanarScene * planar_scene) const
-{
-  std::vector<MppiTrajectoryPoint> probe;
-  if(first_block_m != nullptr){
-    *first_block_m = -1.0;
-  }
-  const bool planar = planar_scene != nullptr && planar_scene->frame.valid;
-  const auto & probe_config = mppi_controller_.config();
-  if(probe_config.motion_model == MppiMotionModel::DiffDrive &&
-     std::fabs(terminal.vx) < 0.05 && std::fabs(terminal.wz) > 1e-3)
-  {
-    return probe;
-  }
-  if(probe_config.evaluation_distance <= 1e-3 ||
-    probe_config.evaluation_step <= 1e-3 ||
-    (planar ? planar_scene->grid.point_count == 0 :
-    (!obstacle_snapshot.cloud || obstacle_snapshot.cloud->points.empty())))
-  {
-    return probe;
-  }
-
-  double x = terminal_pose.position.x;
-  double y = terminal_pose.position.y;
-  const double z = terminal_pose.position.z;
-  double yaw = tf2::getYaw(terminal_pose.orientation);
-  // The arc geometry depends only on the curvature ratio, so the probe stays
-  // meaningful at near-zero speed where the time rollout covers almost nothing.
-  const double direction = terminal.vx >= 0.0 ? 1.0 : -1.0;
-  const double curvature =
-    std::fabs(terminal.vx) > 1e-6 ? terminal.wz / terminal.vx : 0.0;
-  const double step = std::max(0.02, probe_config.evaluation_step);
-  const std::size_t limit = std::max<std::size_t>(
-    1, probe_config.evaluation_max_points);
-  probe.reserve(std::min(
-      limit, static_cast<std::size_t>(
-        std::ceil(probe_config.evaluation_distance / step))));
-
-  std::vector<int> obstacle_ids;
-  double arc = 0.0;
-  while(arc < probe_config.evaluation_distance && probe.size() < limit){
-    const double next_arc = std::min(
-      arc + step, probe_config.evaluation_distance);
-    const double ds_signed = direction * (next_arc - arc);
-    arc = next_arc;
-    const double dtheta = curvature * ds_signed;
-    if(std::fabs(curvature) > 1e-9){
-      x += (std::sin(yaw + dtheta) - std::sin(yaw)) / curvature;
-      y -= (std::cos(yaw + dtheta) - std::cos(yaw)) / curvature;
-    }
-    else{
-      x += ds_signed * std::cos(yaw);
-      y += ds_signed * std::sin(yaw);
-    }
-    yaw = angles::normalize_angle(yaw + dtheta);
-
-    MppiTrajectoryPoint probe_point;
-    probe_point.x = x;
-    probe_point.y = y;
-    probe_point.yaw = yaw;
-    probe_point.obstacle_clearance = std::numeric_limits<double>::infinity();
-    if(planar){
-      // Collision-only: the probe never feeds the repulsion term, so the
-      // clearance refinement is deliberately disabled.
-      const auto query = queryMppiPlanarObstacleGrid(
-        planar_scene->grid, planar_scene->body, x, y, yaw, -1.0);
-      probe_point.in_collision = query.in_collision;
-      probe_point.collision_evaluated = query.evaluated;
-      probe_point.collision_node_checks = query.collision_cell_checks;
-      probe_point.collision_point_checks = query.collision_point_checks;
-    }
-    else{
-      // Only the legacy 3-D path needs a frames-carrying PoseStamped; the
-      // planar branch must never wrap plane coordinates in a global_frame_
-      // header, not even transiently.
-      geometry_msgs::msg::PoseStamped probe_pose;
-      probe_pose.header.frame_id = global_frame_;
-      probe_pose.header.stamp = clock_->now();
-      probe_pose.pose.position.x = x;
-      probe_pose.pose.position.y = y;
-      probe_pose.pose.position.z = z;
-      tf2::Quaternion probe_q;
-      probe_q.setRPY(0.0, 0.0, yaw);
-      probe_q.normalize();
-      probe_pose.pose.orientation = tf2::toMsg(probe_q);
-      const auto collision = evaluateMppiObstacleCollisionForCuboid(
-        transformRobotCuboid(probe_pose), obstacle_snapshot, &obstacle_ids);
-      probe_point.in_collision = collision.in_collision;
-      probe_point.collision_evaluated = collision.evaluated;
-      probe_point.collision_node_checks = collision.node_checks;
-      probe_point.collision_point_checks = collision.point_checks;
-    }
-    probe.push_back(probe_point);
-    if(probe_point.in_collision){
-      if(first_block_m != nullptr){
-        *first_block_m = arc;
-      }
-      break;
-    }
-  }
-  return probe;
 }
 
 MppiCriticData Local_Planner::buildMppiCriticData(
@@ -2648,13 +2505,8 @@ MppiCriticData Local_Planner::buildMppiCriticData(
     obstacle_config.model_dt = controller_config.model_dt;
     obstacle_config.trajectory_point_step = critic_config.trajectory_point_step;
     obstacle_config.inflation_radius = critic_config.inflation_radius;
-    obstacle_config.evaluation_distance = controller_config.evaluation_distance;
-    obstacle_config.evaluation_step = controller_config.evaluation_step;
-    obstacle_config.evaluation_max_points = controller_config.evaluation_max_points;
     obstacle_config.check_every_obstacle_point = false;
     obstacle_config.skip_host_readback = skip_readback;
-    obstacle_config.skip_inplace_rotation_probe =
-      controller_config.motion_model == MppiMotionModel::DiffDrive;
 
     if(planar){
       // Upload the 2-D grid once per composed scene. The monotonic scene
@@ -5896,145 +5748,37 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
     route_source_label_,
     true);
 
-  // nav_msgs/Path carries one colour for the whole polyline, so the two
-  // segments are published separately: green is the time rollout, orange the
-  // distance probe, red the first probe contact. The probe is recomputed from
-  // the published endpoint so the tail stays attached to the rollout that is
-  // actually drawn.
   if(debug_publish_best_trajectory_ && best_traj.getPointsSize() > 0 &&
-    !result.optimal_sequence.empty())
+    !result.optimal_sequence.empty() &&
+    pub_best_trajectory_markers_->get_subscription_count() > 0)
   {
-    const bool want_markers =
-      pub_best_trajectory_markers_->get_subscription_count() > 0;
-    const bool want_probe = pub_best_trajectory_probe_pose_ &&
-      pub_best_trajectory_probe_pose_->get_subscription_count() > 0;
-    if(want_markers || want_probe){
-      double first_block_m = -1.0;
-      // In tilted-plane mode the probe is expanded in the plane and converted
-      // point by point afterwards, so its position and orientation follow the
-      // frozen attitude exactly like the rollout itself.
-      geometry_msgs::msg::Pose terminal_pose;
-      double probe_z = 0.0;
-      if(planar){
-        // Same Ackermann integration the scorer used, so the drawn probe
-        // starts exactly where the drawn rollout ends.
-        const auto terminal = mppiPlanarRolloutTerminal(
-          result.optimal_sequence,
-          std::max(0.02, mppi_controller_.config().model_dt));
-        terminal_pose.position.x = terminal.x;
-        terminal_pose.position.y = terminal.y;
-        terminal_pose.position.z = 0.0;
-        tf2::Quaternion plane_q;
-        plane_q.setRPY(0.0, 0.0, terminal.yaw);
-        terminal_pose.orientation = tf2::toMsg(plane_q);
-      }
-      else{
-        terminal_pose = best_traj.getPoint(best_traj.getPointsSize() - 1).pose;
-        probe_z = terminal_pose.position.z;
-      }
-      const auto probe = buildMppiDistanceProbe(
-        terminal_pose,
-        result.optimal_sequence.back(), obstacle_snapshot, &first_block_m,
-        planar);
-      const auto probePose = [&](const MppiTrajectoryPoint & point) {
-          geometry_msgs::msg::Pose pose;
-          if(planar){
-            const Eigen::Isometry3d plane_pose = mppiPlanarPoseToPlanner(
-              planar_scene.frame, point.x, point.y, point.yaw);
-            const Eigen::Quaterniond orientation(plane_pose.linear());
-            pose.position.x = plane_pose.translation().x();
-            pose.position.y = plane_pose.translation().y();
-            pose.position.z = plane_pose.translation().z();
-            pose.orientation.x = orientation.x();
-            pose.orientation.y = orientation.y();
-            pose.orientation.z = orientation.z();
-            pose.orientation.w = orientation.w();
-          }
-          else{
-            pose.position.x = point.x;
-            pose.position.y = point.y;
-            pose.position.z = probe_z;
-            tf2::Quaternion q;
-            q.setRPY(0.0, 0.0, point.yaw);
-            pose.orientation = tf2::toMsg(q);
-          }
-          return pose;
-        };
+    const auto stamp = clock_->now();
+    visualization_msgs::msg::MarkerArray markers;
 
-      if(want_probe){
-        geometry_msgs::msg::PoseArray probe_arr;
-        probe_arr.header.frame_id = global_frame_;
-        probe_arr.header.stamp = clock_->now();
-        probe_arr.poses.reserve(probe.size());
-        for(const auto & probe_point : probe){
-          probe_arr.poses.push_back(probePose(probe_point));
-        }
-        pub_best_trajectory_probe_pose_->publish(probe_arr);
-      }
-
-      if(want_markers){
-        const auto stamp = clock_->now();
-        visualization_msgs::msg::MarkerArray markers;
-
-        visualization_msgs::msg::Marker rollout_marker;
-        rollout_marker.header.frame_id = global_frame_;
-        rollout_marker.header.stamp = stamp;
-        rollout_marker.ns = "mppi_best";
-        rollout_marker.id = 0;
-        rollout_marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
-        rollout_marker.action = visualization_msgs::msg::Marker::ADD;
-        rollout_marker.scale.x = 0.03;
-        rollout_marker.color.r = 0.10f;
-        rollout_marker.color.g = 0.90f;
-        rollout_marker.color.b = 0.20f;
-        rollout_marker.color.a = 1.0f;
-        rollout_marker.pose.orientation.w = 1.0;
-        rollout_marker.points.reserve(best_traj.getPointsSize());
-        for(unsigned int i = 0; i < best_traj.getPointsSize(); ++i){
-          const auto & pose = best_traj.getPoint(i).pose;
-          geometry_msgs::msg::Point point;
-          point.x = pose.position.x;
-          point.y = pose.position.y;
-          point.z = pose.position.z;
-          rollout_marker.points.push_back(point);
-        }
-        markers.markers.push_back(rollout_marker);
-
-        visualization_msgs::msg::Marker probe_marker = rollout_marker;
-        probe_marker.id = 1;
-        probe_marker.color.r = 1.00f;
-        probe_marker.color.g = 0.55f;
-        probe_marker.color.b = 0.10f;
-        // Start where the rollout ended so the two drawn segments join up.
-        probe_marker.points.clear();
-        probe_marker.points.push_back(rollout_marker.points.back());
-        for(const auto & probe_point : probe){
-          const auto pose = probePose(probe_point);
-          geometry_msgs::msg::Point point;
-          point.x = pose.position.x;
-          point.y = pose.position.y;
-          point.z = pose.position.z;
-          probe_marker.points.push_back(point);
-        }
-        markers.markers.push_back(probe_marker);
-
-        if(first_block_m >= 0.0 && !probe_marker.points.empty()){
-          visualization_msgs::msg::Marker block_marker = rollout_marker;
-          block_marker.id = 2;
-          block_marker.type = visualization_msgs::msg::Marker::SPHERE;
-          block_marker.scale.x = 0.18;
-          block_marker.scale.y = 0.18;
-          block_marker.scale.z = 0.18;
-          block_marker.color.r = 1.00f;
-          block_marker.color.g = 0.10f;
-          block_marker.color.b = 0.10f;
-          block_marker.points.clear();
-          block_marker.pose.position = probe_marker.points.back();
-          markers.markers.push_back(block_marker);
-        }
-        pub_best_trajectory_markers_->publish(markers);
-      }
+    visualization_msgs::msg::Marker rollout_marker;
+    rollout_marker.header.frame_id = global_frame_;
+    rollout_marker.header.stamp = stamp;
+    rollout_marker.ns = "mppi_best";
+    rollout_marker.id = 0;
+    rollout_marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
+    rollout_marker.action = visualization_msgs::msg::Marker::ADD;
+    rollout_marker.scale.x = 0.03;
+    rollout_marker.color.r = 0.10f;
+    rollout_marker.color.g = 0.90f;
+    rollout_marker.color.b = 0.20f;
+    rollout_marker.color.a = 1.0f;
+    rollout_marker.pose.orientation.w = 1.0;
+    rollout_marker.points.reserve(best_traj.getPointsSize());
+    for(unsigned int i = 0; i < best_traj.getPointsSize(); ++i){
+      const auto & pose = best_traj.getPoint(i).pose;
+      geometry_msgs::msg::Point point;
+      point.x = pose.position.x;
+      point.y = pose.position.y;
+      point.z = pose.position.z;
+      rollout_marker.points.push_back(point);
     }
+    markers.markers.push_back(rollout_marker);
+    pub_best_trajectory_markers_->publish(markers);
   }
 
   if(debug_publish_best_trajectory_ && pub_best_trajectory_pose_->get_subscription_count() > 0){

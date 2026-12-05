@@ -79,9 +79,17 @@ MPPI_HD inline MppiControl generatedNoise(
   const std::size_t step)
 {
   constexpr double kTwoPi = 6.283185307179586476925286766559;
+  // Antithetic ±wz pairing across consecutive pairs (2k, 2k+1): both members
+  // share the identical vx perturbation while taking exact opposite wz
+  // perturbations (+nwz, -nwz). Structured candidate counts are always even,
+  // so noised samples begin on an even boundary and every time step (including
+  // step 1) has exact mathematical zero angular noise mean even with
+  // regenerate_noises=false.
+  const std::size_t pair_index = sample / 2u;
+  const double wz_sign = (sample % 2u == 0u) ? 1.0 : -1.0;
   std::uint64_t key = static_cast<std::uint64_t>(params.seed) ^
     (params.noise_generation * 0xD1B54A32D192ED03ULL);
-  key = splitMix64(key + static_cast<std::uint64_t>(sample) * 0x9E3779B97F4A7C15ULL);
+  key = splitMix64(key + static_cast<std::uint64_t>(pair_index) * 0x9E3779B97F4A7C15ULL);
   key = splitMix64(key + static_cast<std::uint64_t>(step) * 0xC2B2AE3D27D4EB4FULL);
   const std::uint64_t bits0 = splitMix64(key + 0x165667B19E3779F9ULL);
   const std::uint64_t bits1 = splitMix64(bits0 + 0x27D4EB2F165667C5ULL);
@@ -91,7 +99,7 @@ MPPI_HD inline MppiControl generatedNoise(
   const double theta = kTwoPi * u2;
   MppiControl noise;
   noise.vx = params.vx_std * radius * cos(theta);
-  noise.wz = params.wz_std * radius * sin(theta);
+  noise.wz = wz_sign * params.wz_std * radius * sin(theta);
   return noise;
 }
 
