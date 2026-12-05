@@ -24,6 +24,8 @@ ackermann:
       offline_planar_collision_radius_m: 0.522
   global_planner:
     raw_route_backend: "graph_a_star"
+  local_planner:
+    xy_goal_tolerance: 0.20
   mppi:
     common:
       motion_model: "ackermann"
@@ -150,6 +152,8 @@ diff_drive:
       offline_planar_collision_radius_m: 0.465
   global_planner:
     raw_route_backend: "graph_a_star"
+  local_planner:
+    xy_goal_tolerance: 0.15
   mppi:
     common:
       motion_model: "diff_drive"

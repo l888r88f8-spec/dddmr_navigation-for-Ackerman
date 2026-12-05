@@ -96,6 +96,12 @@ def configure_vehicle(context, config_path, pcl_config_path=None):
         if global_overrides:
             _merge_nested_dict(settings[global_section]['ros__parameters'], global_overrides)
 
+        if profile.get('local_planner'):
+            _merge_nested_dict(
+                settings['local_planner']['ros__parameters'],
+                profile['local_planner'],
+            )
+
         mppi_profile = profile['mppi']
         mppi = settings['local_planner']['ros__parameters']['mppi']
         for overrides in (mppi_profile['common'], mppi_profile.get(planner, {})):

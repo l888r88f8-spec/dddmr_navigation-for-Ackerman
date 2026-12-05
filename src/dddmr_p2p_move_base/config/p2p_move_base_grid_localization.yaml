@@ -236,7 +236,7 @@ local_planner:
     prune_plane_timeout: 3.0                                                     # 局部裁剪路径失效超时（s）
 
     # 到点判定
-    xy_goal_tolerance: 0.3                                                       # 位置容差（m）
+    xy_goal_tolerance: 0.15                                                      # 位置容差（m，默认差速车；ackermann 由 profile 覆盖为 0.20）
     yaw_goal_tolerance: 3.14                                                     # 局部目标朝向容差（rad）；fast_graph 不检查终点朝向。
 
     # 局部控制后端参数: mppi
