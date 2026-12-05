@@ -5237,12 +5237,22 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
           mppi_config.shift_control_sequence, mppi_config.ax_min,
           mppi_config.model_dt, mppi_config.controller_period, mppi_config.ax_max));
     };
+  MppiControl mppi_anchor_speed = measured_speed;
+  if(std::isfinite(mppi_last_command_.wz)){
+    const double wz_limit = mppi_config.motion_model == MppiMotionModel::Ackermann ?
+      std::min(
+        mppi_config.wz_max,
+        std::fabs(std::max(mppi_config.vx_min, std::fabs(measured_speed.vx))) *
+        std::tan(mppi_config.max_steer) / std::max(1e-6, mppi_config.wheelbase)) :
+      mppi_config.wz_max;
+    mppi_anchor_speed.wz = std::max(-wz_limit, std::min(wz_limit, mppi_last_command_.wz));
+  }
   for(; optimization_attempts < max_optimization_attempts; ++optimization_attempts){
     bypass_progress_rejected = false;
     weighted_bypass_progress = MppiBypassProgress::None;
     try{
     result = mppi_controller_.optimizeBatch(
-      measured_speed,
+      mppi_anchor_speed,
       score_function,
       [&]() {
         MppiDirectionalContext context{
@@ -5299,6 +5309,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
       }
       mppi_controller_.resetControlSequenceForRetry(
         measured_speed, entry_avoidance_state);
+      mppi_last_command_ = measured_speed;
       if(cmd_vel != nullptr){
         cmd_vel->linear.x = 0.0;
         cmd_vel->linear.y = 0.0;
@@ -5319,6 +5330,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
       }
       mppi_controller_.resetControlSequenceForRetry(
         measured_speed, entry_avoidance_state);
+      mppi_last_command_ = measured_speed;
       if(cmd_vel != nullptr){
         cmd_vel->linear.x = 0.0;
         cmd_vel->linear.y = 0.0;
@@ -5715,6 +5727,7 @@ dddmr_sys_core::PlannerState Local_Planner::computeMppiControlCommand(
     }
     mppi_controller_.resetControlSequenceForRetry(
       measured_speed, entry_avoidance_state);
+    mppi_last_command_ = measured_speed;
     RCLCPP_WARN_THROTTLE(
       this->get_logger().get_child(name_), *clock_, 2000,
       "MPPI trigger: state=PATH_BLOCKED_REPLANNING, action=route_replan, reason=%s, controller=%s, route_version=%zu, goal_seq=%zu, source=%s, attempts=%zu",
