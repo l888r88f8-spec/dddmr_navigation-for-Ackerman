@@ -3098,9 +3098,12 @@ double Local_Planner::mppiCurvatureSpeedCap() const
   if(max_kappa > 1e-4){
     const double min_radius = 1.0 / max_kappa;
     if(min_radius < mppi_curvature_min_radius_){
-      const double scaled = std::min(
-        vx_max * (min_radius / mppi_curvature_min_radius_),
-        std::sqrt(0.55 * min_radius));
+      // Continuous centripetal-acceleration speed cap anchored at vx_max when
+      // min_radius == mppi_curvature_min_radius_, avoiding step-jump speed-cap
+      // oscillation at the threshold boundary.
+      const double a_lat_max =
+        (vx_max * vx_max) / std::max(0.5, mppi_curvature_min_radius_);
+      const double scaled = std::sqrt(a_lat_max * min_radius);
       curvature_cap = std::max(min_speed, std::min(vx_max, scaled));
     }
   }

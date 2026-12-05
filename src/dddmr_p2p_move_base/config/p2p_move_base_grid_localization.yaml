@@ -256,7 +256,7 @@ local_planner:
       wz_std: 0.40                                                               # 双轮差速角速度噪声标准差，支持原地转向与大曲率绕障
       vx_min: 0.0                                                                # 双轮差速前向最小线速度（允许 0 速原地转向）
       vx_max: 1.5                                                                # 双轮差速车前向速度上限（m/s）
-      goal_slowdown_distance: 0.3                                                # 距终点该距离内线速度上限从 vx_max 线性降到 vx_min；0 关闭
+      goal_slowdown_distance: 1.2                                                # 距终点该距离内线速度上限从 vx_max 线性降到 vx_min；0 关闭（ackermann 由 profile 覆盖为 2.2）
       reverse_recovery_enabled: true                                             # 前进不可行时，按后退后能否完整绕障选择退让路线
       reverse_max_speed: 0.35                                                    # 倒车速度上限（m/s）
       reverse_bypass_max_speed: 0.70                                             # 倒车后前向绕行阶段速度上限（m/s）

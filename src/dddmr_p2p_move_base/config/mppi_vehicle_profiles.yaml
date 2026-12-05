@@ -32,10 +32,11 @@ ackermann:
       vx_max: 2.0
       vx_std: 0.35
       wz_max: 1.25
-      az_max: 1.5
-      curvature_lookahead_distance: 3.5
-      curvature_min_radius: 2.2
-      curvature_min_speed: 0.70
+      az_max: 1.2
+      goal_slowdown_distance: 2.2
+      curvature_lookahead_distance: 4.5
+      curvature_min_radius: 6.5
+      curvature_min_speed: 0.65
       reorientation:
         enabled: true
         prefer_three_point: true
@@ -56,7 +57,7 @@ ackermann:
         max_duration_sec: 20.0
         cooldown_sec: 1.5
       structured_min_vx: 0.65
-      temperature: 0.30
+      temperature: 0.35
       gamma: 0.008
       critics:
         - "ConstraintCritic"
@@ -82,14 +83,14 @@ ackermann:
       GoalCritic:
         cost_weight: 5.0
         cost_power: 1
-        threshold_to_consider: 0.5
+        threshold_to_consider: 1.5
       GoalAngleCritic:
         cost_weight: 3.0
         cost_power: 1
         threshold_to_consider: 0.5
         symmetric_yaw_tolerance: false
       PathAlignCritic:
-        cost_weight: 14.0
+        cost_weight: 12.0
         cost_power: 1
         threshold_to_consider: 0.5
         max_path_occupancy_ratio: 0.07
@@ -97,7 +98,7 @@ ackermann:
         trajectory_point_step: 2
         use_path_orientations: true
       PathFollowCritic:
-        cost_weight: 6.0
+        cost_weight: 5.5
         cost_power: 1
         threshold_to_consider: 0.3
         offset_from_furthest: 6
@@ -114,13 +115,13 @@ ackermann:
         threshold_to_consider: 0.5
     grid:
       vx_max: 2.0
-      wz_std: 0.30
+      wz_std: 0.25
       prediction_horizon_sec: 2.5
       ObstaclesCritic:
         inflation_radius: 2.0
         trajectory_point_step: 2
       GoalCritic:
-        threshold_to_consider: 0.3
+        threshold_to_consider: 1.5
       PathAlignCritic:
         trajectory_point_step: 2
       PathFollowCritic:
