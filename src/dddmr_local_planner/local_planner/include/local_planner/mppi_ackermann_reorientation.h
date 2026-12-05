@@ -27,7 +27,7 @@ struct MppiAckermannReorientationConfig
   double max_reverse_leg_arc = 2.30;
   double max_reverse_leg_yaw_rad = 1.45;       // ~83 deg
   double max_forward_leg_arc = 3.60;
-  double max_uturn_arc = 5.60;
+  double max_uturn_arc = 8.50;
   int max_leg_switches = 6;
   double max_duration_sec = 20.0;
   double cooldown_sec = 1.5;
@@ -142,6 +142,7 @@ private:
   std::size_t active_goal_seq_{0};
   bool has_goal_seq_{false};
   double start_time_sec_{0.0};
+  double leg_start_time_sec_{0.0};
   double brake_start_sec_{0.0};
   double cooldown_until_sec_{-1.0};
   double leg_arc_traveled_{0.0};

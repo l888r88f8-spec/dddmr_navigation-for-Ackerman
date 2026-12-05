@@ -17,7 +17,8 @@ from rclpy.clock import Clock, ClockType
 
 from .ros_util import RobotNode, STATE_QOS, changes_time_mode, spin
 
-TARGETS = ("localization", "navigation", "chassis", "imu", "lidar")
+TARGETS = ("localization", "navigation", "mapping", "exploration", "chassis", "imu", "lidar")
+DRIVER_TARGETS = ("chassis", "imu", "lidar")
 IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 LAUNCH_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:py|xml|yaml)")
 
@@ -41,7 +42,7 @@ class ProcessAgent(RobotNode):
         self.default_map = self.declare_parameter("default_map", "hesai_sim2").value
         self.targets = {name: Target(name) for name in TARGETS}
         self.driver = {}
-        for name in TARGETS[2:]:
+        for name in DRIVER_TARGETS:
             defaults = ("hunter_base", "hunter_base.launch.py") if (
                 name == "chassis" and self.robot == "ackermann") else ("", "")
             package = self.declare_parameter(name + ".package", defaults[0]).value
@@ -91,6 +92,12 @@ class ProcessAgent(RobotNode):
             return ["p2p_move_base", "p2p_move_base_navigation.launch.py", f"robot:={robot}",
                     f"namespace:={robot}", "cooperative:=true", f"planner:={planner}",
                     f"map_path:={path}", use_sim, "use_rviz:=false"], str(path), planner
+        if target == "mapping":
+            return ["pgo", "hesai_mapping.launch.py", f"robot:={robot}",
+                    "use_rviz:=false", use_sim], "", ""
+        if target == "exploration":
+            return ["p2p_move_base", "p2p_move_base_exploration.launch.py", f"robot:={robot}",
+                    "cooperative:=true", "use_rviz:=false", use_sim], "", ""
         if target not in self.driver:
             raise ValueError("driver launch is not configured on this vehicle")
         if request.use_sim:
@@ -114,7 +121,7 @@ class ProcessAgent(RobotNode):
         if code is not None:
             target.exit_code = code
         detail = "running" if running else "stopped"
-        if target.name in TARGETS[2:] and target.name not in self.driver:
+        if target.name in DRIVER_TARGETS and target.name not in self.driver:
             detail = "driver not configured"
         return ProcessTargetState(target=target.name, running=running, pid=process.pid if running else 0,
                                   last_exit_code=target.exit_code, active_map_path=target.map_path,
@@ -166,7 +173,18 @@ class ProcessAgent(RobotNode):
                     response.ok, response.message = True, "already running"
                     response.state = self.state(target)
                     return response
+                if target.name in ("mapping", "exploration"):
+                    if self.state(self.targets["localization"]).running or self.state(self.targets["navigation"]).running:
+                        raise ValueError("请先停止定位与导航，再启动建图或探索")
+                if target.name == "exploration" and not self.state(self.targets["mapping"]).running:
+                    raise ValueError("请先启动建图，再启动自主探索")
+                if target.name in ("localization", "navigation"):
+                    if self.state(self.targets["mapping"]).running or self.state(self.targets["exploration"]).running:
+                        raise ValueError("请先停止建图与探索，再启动定位或导航")
                 args, map_path, planner = self.command(request)
+            if request.action == "stop" and target.name == "mapping":
+                if self.state(self.targets["exploration"]).running:
+                    self.stop_target(self.targets["exploration"])
             self.stop_target(target)
             if request.action != "stop":
                 process = subprocess.Popen(

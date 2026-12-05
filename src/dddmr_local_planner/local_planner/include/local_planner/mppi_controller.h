@@ -420,7 +420,9 @@ private:
     MppiAvoidanceStage & avoidance_stage,
     bool allow_side_transition,
     std::string & backend_error);
-  void smoothControlSequence(const MppiControl & measured_speed);
+  void smoothControlSequence(
+    const MppiControl & measured_speed,
+    double vx_max_override = -1.0);
   void updateControlHistory(const MppiControl & command);
   void shiftControlSequence();
   MppiResult optimizeBatchImpl(

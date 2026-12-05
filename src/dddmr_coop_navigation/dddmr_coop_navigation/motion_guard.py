@@ -4,7 +4,7 @@ from time import monotonic
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from action_msgs.srv import CancelGoal
-from dddmr_coop_msgs.msg import CoopRoleCommand, MotionState
+from dddmr_coop_msgs.msg import CoopRoleCommand, MotionState, ProcessStatus
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import SetParametersResult
@@ -41,10 +41,13 @@ class MotionGuard(RobotNode):
         self.manual_nav = False
         self.manual_goal_deadline = -math.inf
         self.manual_goal_seen = False
+        self.exploration_running = False
+        self.process_status_at = -math.inf
         self.output = self.create_publisher(Twist, "cmd_vel", 1)
         self.state = self.create_publisher(MotionState, "coop/motion_state", SENSOR_QOS)
         self.create_subscription(CoopRoleCommand, "coop/assist_command", self.receive_role, 5)
         self.create_subscription(Odometry, "odom", self.receive_odom, SENSOR_QOS)
+        self.create_subscription(ProcessStatus, "process_agent/status", self.receive_process_status, STATE_QOS)
         self.action_status = self.create_subscription(
             GoalStatusArray, "p2p_move_base/_action/status", self.action, STATE_QOS)
         self.cancel_goal = self.create_client(CancelGoal, "p2p_move_base/_action/cancel_goal")
@@ -61,7 +64,7 @@ class MotionGuard(RobotNode):
             manual, received = self.motion["manual"]
             manual_active = (manual is not None and now - received <= self.command_timeout
                              and bool(manual.linear.x or manual.angular.z))
-            if (self.goal_active or self.manual_nav
+            if (self.goal_active or self.manual_nav or self.exploration_active(now)
                     or self.can_move(now) and (self.role == CoopRoleCommand.NORMAL_TASK or manual_active)):
                 return SetParametersResult(successful=False, reason="请先停止此车的运动指令")
             self.last_role = self.last_stamp = self.odom_at = -math.inf
@@ -147,6 +150,17 @@ class MotionGuard(RobotNode):
             response.message = "vehicle is not ready for manual navigation"
         return response
 
+    def receive_process_status(self, msg):
+        if msg.robot_id != self.robot:
+            return
+        self.process_status_at = monotonic()
+        self.exploration_running = any(
+            item.target == "exploration" and item.running for item in msg.targets
+        )
+
+    def exploration_active(self, now):
+        return self.exploration_running and now - self.process_status_at <= 3.0
+
     def can_move(self, now):
         return (not self.locked and now - self.last_role <= self.lease_timeout
                 and now - self.odom_at <= self.odom_timeout)
@@ -179,8 +193,14 @@ class MotionGuard(RobotNode):
         if self.manual_nav and not self.manual_goal_seen and now > self.manual_goal_deadline:
             self.manual_nav = False
         nav = self.can_move(now) and (
-            self.role == CoopRoleCommand.NORMAL_TASK or self.manual_nav)
-        manual = self.can_move(now) and self.role == CoopRoleCommand.IDLE and not nav and not self.goal_active
+            self.role == CoopRoleCommand.NORMAL_TASK
+            or self.manual_nav
+            or (self.role == CoopRoleCommand.IDLE and self.exploration_active(now))
+        )
+        manual = (
+            self.can_move(now) and self.role == CoopRoleCommand.IDLE
+            and not nav and not self.goal_active
+        )
         command, received = self.motion["nav" if nav else "manual"]
         available = command is not None and now - received <= self.command_timeout
         if not available or not (nav or manual):

@@ -3202,22 +3202,22 @@ double Local_Planner::mppiCurvatureSpeedCap() const
       const double target_yaw = std::atan2(dy, dx);
       const double heading_err =
         std::fabs(angles::shortest_angular_distance(robot_yaw, target_yaw));
-      if(heading_err > 0.45){
-        const double ratio = std::min(1.0, (heading_err - 0.45) / (1.20 - 0.45));
-        const double heading_min_speed = std::min(vx_max, std::max(min_speed, 0.65));
+      if(heading_err > 0.60){
+        const double ratio = std::min(1.0, (heading_err - 0.60) / (1.40 - 0.60));
+        const double heading_min_speed = std::min(vx_max, std::max(min_speed, 0.70));
         heading_cap = vx_max - ratio * (vx_max - heading_min_speed);
       }
     }
   }
 
-  // Subsample chord points >= 0.55 m apart inside the lookahead window to
+  // Subsample chord points >= 0.85 m apart inside the lookahead window to
   // suppress grid discretization jitter while capturing sharp turns.
   std::vector<geometry_msgs::msg::Point> chords;
   chords.push_back(prune_plan_.poses[start_idx].pose.position);
   for(std::size_t i = start_idx + 1; i <= end_idx; ++i){
     const auto & cur = prune_plan_.poses[i].pose.position;
     const auto & last = chords.back();
-    if(std::hypot(cur.x - last.x, cur.y - last.y) >= 0.55 || i == end_idx){
+    if(std::hypot(cur.x - last.x, cur.y - last.y) >= 0.85 || i == end_idx){
       chords.push_back(cur);
     }
   }

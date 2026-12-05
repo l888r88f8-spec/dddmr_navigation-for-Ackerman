@@ -1059,7 +1059,7 @@ MppiResult MppiController::optimizeBatchImpl(
   latched_side_quality_advantage_cycles_ = provisional_quality_advantage_cycles;
   avoidance_stage_ = provisional_avoidance_stage;
   result.has_valid_control = true;
-  smoothControlSequence(measured_speed);
+  smoothControlSequence(measured_speed, effective_vx_max);
   result.optimal_sequence = control_sequence_;
   const std::size_t command_index =
     config_.shift_control_sequence && control_sequence_.size() > 1 ? 1 : 0;
@@ -2202,11 +2202,17 @@ MppiController::UpdateStatistics MppiController::applySoftmaxUpdate(
 }
 
 void MppiController::smoothControlSequence(
-  const MppiControl & measured_speed)
+  const MppiControl & measured_speed,
+  const double vx_max_override)
 {
   if(control_sequence_.size() < 20){
     return;
   }
+
+  const double effective_vx_max =
+    (vx_max_override > 0.0 && std::isfinite(vx_max_override)) ?
+    std::max(config_.vx_min, std::min(config_.vx_max, vx_max_override)) :
+    config_.vx_max;
 
   static constexpr std::array<double, 9> coefficients{
     -21.0 / 231.0, 14.0 / 231.0, 39.0 / 231.0,
@@ -2252,7 +2258,12 @@ void MppiController::smoothControlSequence(
   }
   for(std::size_t step = first_filtered_step; step < filtered.size(); ++step){
     const double dt = step == 0 ? config_.controller_period : config_.model_dt;
-    const auto constrained = constrainControl(previous, filtered[step], dt);
+    // Never let Savitzky-Golay edge overshoot violate the active speed cap
+    // while still honoring physical deceleration when measured speed is above cap.
+    const double step_vx_max = std::max(
+      effective_vx_max, previous.vx + config_.ax_min * dt);
+    const auto constrained = constrainControl(
+      previous, filtered[step], dt, config_.vx_min, step_vx_max);
     if(!std::isfinite(constrained.vx) || !std::isfinite(constrained.wz)){
       control_sequence_ = unfiltered;
       return;

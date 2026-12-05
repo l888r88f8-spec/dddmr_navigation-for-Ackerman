@@ -26,13 +26,15 @@ def _merge_nested_dict(target, overrides):
 
 def configure_vehicle(context, config_path):
     robot = LaunchConfiguration('robot').perform(context)
+    cooperative = LaunchConfiguration('cooperative').perform(context) == 'true'
+    cmd_vel_topic = f'/{robot}/coop/cmd_vel_nav' if cooperative else f'/{robot}/cmd_vel'
     settings = yaml.safe_load(Path(config_path).read_text(encoding='utf-8'))
     settings['/**']['ros__parameters'].update({
         'robot_base_frame': f'{robot}/mapping_base_link',
         'sensor_frame': f'{robot}/mapping_lidar_link',
         'input_cloud_topic': '/pgo/current_lidar',
         'odom_topic': f'/{robot}/odom',
-        'cmd_vel_topic': f'/{robot}/cmd_vel',
+        'cmd_vel_topic': cmd_vel_topic,
     })
     profiles_path = Path(config_path).with_name('mppi_vehicle_profiles.yaml')
     profile = yaml.safe_load(profiles_path.read_text(encoding='utf-8'))[robot]
@@ -56,6 +58,7 @@ def configure_vehicle(context, config_path):
     return [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=remove_config)])),
         SetLaunchConfiguration('active_exploration_config', str(rewritten_config)),
+        SetLaunchConfiguration('active_exploration_cmd_vel', cmd_vel_topic),
     ]
 
 
@@ -93,10 +96,18 @@ def generate_launch_description():
     )
     active_exploration_config = LaunchConfiguration(
         'active_exploration_config', default=exploration_config)
+    active_exploration_cmd_vel = LaunchConfiguration(
+        'active_exploration_cmd_vel', default='/diff_drive/cmd_vel')
 
     return LaunchDescription([
         DeclareLaunchArgument('robot', default_value='diff_drive',
                               choices=('diff_drive', 'ackermann')),
+        DeclareLaunchArgument(
+            'cooperative',
+            default_value='false',
+            choices=('false', 'true'),
+            description='Route cmd_vel through /{robot}/coop/cmd_vel_nav for motion_guard arbitration.',
+        ),
         DeclareLaunchArgument(
             'use_sim',
             default_value=os.environ.get('USE_SIM_TIME') or 'false',
@@ -215,7 +226,7 @@ def generate_launch_description():
                 'sensor_frame': mapping_lidar,
                 'input_cloud_topic': registered_scan,
                 'odom_topic': ParameterValue(['/', robot, '/odom'], value_type=str),
-                'cmd_vel_topic': ParameterValue(['/', robot, '/cmd_vel'], value_type=str),
+                'cmd_vel_topic': ParameterValue(active_exploration_cmd_vel, value_type=str),
             }],
         ),
 

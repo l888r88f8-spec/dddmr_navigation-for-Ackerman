@@ -161,6 +161,7 @@ void MppiAckermannReorientation::beginLeg(
   const MppiAckermannReorientationInput & input)
 {
   phase_ = next_phase;
+  leg_start_time_sec_ = input.now_sec;
   leg_arc_traveled_ = 0.0;
   leg_yaw_rotated_ = 0.0;
   prev_robot_x_ = input.robot_x;
@@ -221,8 +222,8 @@ MppiControl MppiAckermannReorientation::computeStepCommand(
   const MppiConfig & mppi_config) const
 {
   const double step_dt = std::max(1e-3, dt);
-  const double ax_max = std::max(0.1, std::fabs(mppi_config.ax_max));
-  const double ax_min = std::max(0.1, std::fabs(mppi_config.ax_min));
+  const double ax_max = std::min(1.2, std::max(0.1, std::fabs(mppi_config.ax_max)));
+  const double ax_min = std::min(1.2, std::max(0.1, std::fabs(mppi_config.ax_min)));
   const double az_max = std::max(0.2, std::fabs(mppi_config.az_max));
 
   double vx = target_vx;
@@ -409,23 +410,66 @@ MppiAckermannReorientationResult MppiAckermannReorientation::update(
       }
     }
     else{
-      // Forward U-turn priority (if configured false)
-      const double fwd_pos_score = score_probe(fwd_pos, +1, 4.5, 0.25);
-      const double fwd_neg_score = score_probe(fwd_neg, -1, 4.5, 0.25);
-      if(fwd_pos_score >= 0.0 || fwd_neg_score >= 0.0){
-        selected = true;
-        initial_phase = Phase::Forward;
-        chosen_sign = fwd_pos_score >= fwd_neg_score ? +1 : -1;
-        chosen_three_point = false;
-      }
-      else{
-        const double rev_pos_score = score_probe(rev_pos, +1, config_.max_reverse_leg_arc, 0.15);
-        const double rev_neg_score = score_probe(rev_neg, -1, config_.max_reverse_leg_arc, 0.15);
-        if(rev_pos_score >= 0.0 || rev_neg_score >= 0.0){
+      // Forward U-turn priority: decisive forward swing whenever space allows;
+      // falls back to 3-point turn (reverse first) when front space is tight.
+      const double min_uturn_arc = 1.50;
+      if(abs_heading_err < kSymmetricHeadingThresholdRad){
+        if(probe_for(fwd_pos, fwd_neg, preferred_sign).free_arc >= 1.20){
+          selected = true;
+          initial_phase = Phase::Forward;
+          chosen_sign = preferred_sign;
+          chosen_three_point = false;
+        }
+        else if(probe_for(fwd_pos, fwd_neg, -preferred_sign).free_arc >= 2.20){
+          selected = true;
+          initial_phase = Phase::Forward;
+          chosen_sign = -preferred_sign;
+          chosen_three_point = false;
+        }
+        else if(probe_for(rev_pos, rev_neg, preferred_sign).free_arc >= config_.min_leg_free_arc){
           selected = true;
           initial_phase = Phase::Reverse;
-          chosen_sign = rev_pos_score >= rev_neg_score ? +1 : -1;
+          chosen_sign = preferred_sign;
           chosen_three_point = true;
+        }
+        else if(probe_for(rev_pos, rev_neg, -preferred_sign).free_arc >= config_.min_leg_free_arc){
+          selected = true;
+          initial_phase = Phase::Reverse;
+          chosen_sign = -preferred_sign;
+          chosen_three_point = true;
+        }
+        else if(probe_for(fwd_pos, fwd_neg, preferred_sign).free_arc >= config_.min_leg_free_arc){
+          selected = true;
+          initial_phase = Phase::Forward;
+          chosen_sign = preferred_sign;
+          chosen_three_point = false;
+        }
+      }
+      else{
+        const double best_fwd_arc = std::max(fwd_pos.free_arc, fwd_neg.free_arc);
+        if(best_fwd_arc >= min_uturn_arc){
+          const double fwd_pos_score = score_probe(fwd_pos, +1, 4.5, 0.15);
+          const double fwd_neg_score = score_probe(fwd_neg, -1, 4.5, 0.15);
+          selected = true;
+          initial_phase = Phase::Forward;
+          chosen_sign = fwd_pos_score >= fwd_neg_score ? +1 : -1;
+          chosen_three_point = false;
+        }
+        else{
+          const double rev_pos_score = score_probe(rev_pos, +1, config_.max_reverse_leg_arc, 0.15);
+          const double rev_neg_score = score_probe(rev_neg, -1, config_.max_reverse_leg_arc, 0.15);
+          if(rev_pos_score >= 0.0 || rev_neg_score >= 0.0){
+            selected = true;
+            initial_phase = Phase::Reverse;
+            chosen_sign = rev_pos_score >= rev_neg_score ? +1 : -1;
+            chosen_three_point = true;
+          }
+          else if(best_fwd_arc >= config_.min_leg_free_arc){
+            selected = true;
+            initial_phase = Phase::Forward;
+            chosen_sign = fwd_pos.free_arc >= fwd_neg.free_arc ? +1 : -1;
+            chosen_three_point = false;
+          }
         }
       }
     }
@@ -520,11 +564,19 @@ MppiAckermannReorientationResult MppiAckermannReorientation::update(
     const bool arc_limit_hit = leg_arc_traveled_ >= config_.max_reverse_leg_arc;
     const bool yaw_limit_hit = leg_yaw_rotated_ >= config_.max_reverse_leg_yaw_rad;
     const bool obstacle_ahead = probe.free_arc <= stop_dist;
+    const bool reverse_stalled =
+      (input.now_sec - leg_start_time_sec_) >= 3.0 &&
+      leg_arc_traveled_ < 0.25 &&
+      leg_yaw_rotated_ < 0.25;
 
-    if(handoff_ready || arc_limit_hit || yaw_limit_hit || obstacle_ahead){
+    if(handoff_ready || arc_limit_hit || yaw_limit_hit || obstacle_ahead || reverse_stalled){
       tick_reason = handoff_ready ? "reverse_handoff_angle" :
+        (reverse_stalled ? "reverse_stall_switch_forward" :
         (obstacle_ahead ? "reverse_obstacle_margin" :
-        (yaw_limit_hit ? "reverse_yaw_limit" : "reverse_arc_limit"));
+        (yaw_limit_hit ? "reverse_yaw_limit" : "reverse_arc_limit")));
+      if(reverse_stalled){
+        three_point_mode_ = false;  // Promote to full forward U-turn if reverse stalls.
+      }
       beginBrake(Phase::BrakeToForward, input);
       if(probe.free_arc <= 0.12){
         last_command_ = MppiControl{0.0, 0.0};
@@ -618,15 +670,10 @@ MppiAckermannReorientationResult MppiAckermannReorientation::update(
     active_kappa = fwd_kappa;
   }
 
-  // Blend reference smoothly from measured speed (don't lag behind true speed
-  // if vehicle decelerated faster, and don't jump away from previous command).
-  MppiControl reference = last_command_;
-  if(std::fabs(input.measured_speed.vx - last_command_.vx) > 0.25){
-    reference = input.measured_speed;
-  }
-
+  // Ramp continuously from last_command_ rather than snapping back to lagged
+  // odometry twist, which would repeatedly chop cmd_vx during acceleration.
   const MppiControl cmd = computeStepCommand(
-    reference,
+    last_command_,
     target_vx,
     active_kappa,
     turn_sign_,
